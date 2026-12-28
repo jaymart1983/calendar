@@ -15,9 +15,32 @@
   let view = $state<ViewMode>('month');
   let anchor = $state(new Date());
   let sourceFilter = $state<string>('');
+  let showContributorOverlay = $state(false);
   let events = $state<CalendarEvent[]>([]);
+  let contribBlocks = $state<
+    Array<{
+      id: string;
+      contributor_user_id: string;
+      contributor_name?: string;
+      title: string;
+      kind: string;
+      start_at: string;
+      end_at: string;
+    }>
+  >([]);
+  let contributors = $state<Array<{ user_id: string; display_name: string; email: string }>>([]);
   let loading = $state(true);
   let errorMsg = $state('');
+
+  // Shift request modal state
+  let shiftModalOpen = $state(false);
+  let shiftContribId = $state('');
+  let shiftTitle = $state('Babysitting Shift');
+  let shiftLocation = $state('');
+  let shiftNotes = $state('');
+  let shiftStart = $state('');
+  let shiftEnd = $state('');
+  let shiftSaving = $state(false);
 
   // Create / edit modal state
   let modalOpen = $state(false);
@@ -74,6 +97,22 @@
       if (sourceFilter) params.set('source', sourceFilter);
       const res = await apiFetch<{ events: CalendarEvent[] }>(`/api/calendar/events?${params.toString()}`);
       events = res.events || [];
+      if (showContributorOverlay) {
+        try {
+          const [ov, cl] = await Promise.all([
+            apiFetch<{ availability: typeof contribBlocks }>(
+              `/api/calendar/contributors/availability?start=${encodeURIComponent(start.toISOString())}&end=${encodeURIComponent(end.toISOString())}`
+            ),
+            apiFetch<{ contributors: typeof contributors }>('/api/calendar/contributors')
+          ]);
+          contribBlocks = ov.availability || [];
+          contributors = cl.contributors || [];
+        } catch {
+          contribBlocks = [];
+        }
+      } else {
+        contribBlocks = [];
+      }
     } catch (err) {
       errorMsg = err instanceof Error ? err.message : 'Failed to load events';
     } finally {
@@ -85,9 +124,56 @@
     void view;
     void anchor;
     void sourceFilter;
+    void showContributorOverlay;
     void calendarStore.isHousehold;
     void loadEvents();
   });
+
+  async function openShiftModal() {
+    if (contributors.length === 0) {
+      try {
+        const cl = await apiFetch<{ contributors: typeof contributors }>('/api/calendar/contributors');
+        contributors = cl.contributors || [];
+      } catch {
+        contributors = [];
+      }
+    }
+    const start = new Date(anchor);
+    start.setHours(18, 0, 0, 0);
+    const end = new Date(start.getTime() + 3 * 3600 * 1000);
+    shiftContribId = contributors[0]?.user_id || '';
+    shiftTitle = 'Babysitting Shift';
+    shiftLocation = '';
+    shiftNotes = '';
+    shiftStart = toLocalDateInput(start);
+    shiftEnd = toLocalDateInput(end);
+    shiftModalOpen = true;
+  }
+
+  async function sendShiftRequest(e: SubmitEvent) {
+    e.preventDefault();
+    if (!shiftContribId || shiftSaving) return;
+    shiftSaving = true;
+    errorMsg = '';
+    try {
+      await apiFetch('/api/calendar/shift-requests', {
+        method: 'POST',
+        body: JSON.stringify({
+          contributor_user_id: shiftContribId,
+          title: shiftTitle.trim() || 'Babysitting Shift',
+          location: shiftLocation.trim(),
+          notes: shiftNotes.trim(),
+          start_at: new Date(shiftStart).toISOString(),
+          end_at: new Date(shiftEnd).toISOString()
+        })
+      });
+      shiftModalOpen = false;
+    } catch (err) {
+      errorMsg = err instanceof Error ? err.message : 'Failed to send shift request';
+    } finally {
+      shiftSaving = false;
+    }
+  }
 
   function shiftPeriod(delta: number) {
     const d = new Date(anchor);
@@ -260,9 +346,36 @@
           {/each}
         </select>
 
+        <label style="display:inline-flex;align-items:center;gap:0.35rem;font-size:0.85rem;">
+          <input type="checkbox" bind:checked={showContributorOverlay} />
+          <span>Sitter Overlay</span>
+        </label>
+
+        <button type="button" class="mwap-btn" onclick={openShiftModal}>Request Shift</button>
         <button type="button" class="mwap-btn mwap-btn-primary" onclick={() => openNewModal()}>+ New Event</button>
       </div>
     </header>
+
+    {#if showContributorOverlay}
+      <div class="mwap-card" style="padding:0.85rem 1rem;display:flex;flex-direction:column;gap:0.4rem;">
+        <strong style="font-size:0.9rem;">Contributor Availability Overlay ({contribBlocks.length})</strong>
+        {#if contribBlocks.length === 0}
+          <span style="font-size:0.84rem;color:var(--text-muted);">
+            No contributor availability blocks in this view range. Invite babysitters in Settings.
+          </span>
+        {:else}
+          <div style="display:flex;flex-wrap:wrap;gap:0.45rem;">
+            {#each contribBlocks as blk (blk.id)}
+              <span class="cal-badge">
+                <span class="cal-src-dot src-babysitter"></span>
+                {blk.contributor_name || 'Contributor'}: {blk.title} ({blk.kind}) ·
+                {formatTimeShort(blk.start_at, tz)}–{formatTimeShort(blk.end_at, tz)}
+              </span>
+            {/each}
+          </div>
+        {/if}
+      </div>
+    {/if}
 
     {#if errorMsg}
       <div class="mwap-card" role="alert" style="border-color:var(--danger);color:var(--danger);padding:0.75rem 1rem;">
@@ -476,6 +589,55 @@
       </div>
     </div>
   </form>
+</Dialog>
+
+<Dialog open={shiftModalOpen} title="Request Babysitting Shift" onClose={() => (shiftModalOpen = false)}>
+  {#if contributors.length === 0}
+    <p style="margin:0;color:var(--text-muted);">
+      No contributors invited yet. Invite a babysitter in <a href="/settings#contributors">Settings</a> first.
+    </p>
+  {:else}
+    <form class="event-form" onsubmit={sendShiftRequest}>
+      <label class="field">
+        <span>Contributor / Babysitter</span>
+        <select class="mwap-input" required bind:value={shiftContribId}>
+          {#each contributors as c (c.user_id)}
+            <option value={c.user_id}>{c.display_name} ({c.email})</option>
+          {/each}
+        </select>
+      </label>
+      <label class="field">
+        <span>Shift Title</span>
+        <input class="mwap-input" required bind:value={shiftTitle} />
+      </label>
+      <div class="field-row">
+        <label class="field">
+          <span>Start</span>
+          <input class="mwap-input" type="datetime-local" required bind:value={shiftStart} />
+        </label>
+        <label class="field">
+          <span>End</span>
+          <input class="mwap-input" type="datetime-local" required bind:value={shiftEnd} />
+        </label>
+      </div>
+      <label class="field">
+        <span>Location (optional)</span>
+        <input class="mwap-input" bind:value={shiftLocation} />
+      </label>
+      <label class="field">
+        <span>Notes</span>
+        <textarea class="mwap-input" rows="2" bind:value={shiftNotes}></textarea>
+      </label>
+      <div class="modal-actions">
+        <div style="margin-left:auto;display:flex;gap:0.5rem;">
+          <button type="button" class="mwap-btn" onclick={() => (shiftModalOpen = false)}>Cancel</button>
+          <button type="submit" class="mwap-btn mwap-btn-primary" disabled={shiftSaving}>
+            {shiftSaving ? 'Sending…' : 'Send Shift Request'}
+          </button>
+        </div>
+      </div>
+    </form>
+  {/if}
 </Dialog>
 
 <style>

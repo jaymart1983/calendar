@@ -18,6 +18,7 @@ import (
 	"github.com/jaymart1983/homelab-ops/platform/pkg/mcp"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/media"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/notify"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/security"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/sse"
 )
 
@@ -52,9 +53,12 @@ type Service struct {
 	httpClient *http.Client
 	nowFn      func() time.Time
 
-	inviteMu     sync.Mutex
-	endpoints    ExternalEndpoints
-	gOAuthStates *googleOAuthStateStore
+	inviteMu       sync.Mutex
+	bookingMu      sync.Mutex
+	bookingLimiter *security.IPRateLimiter
+	turnstile      auth.TurnstileVerifier
+	endpoints      ExternalEndpoints
+	gOAuthStates   *googleOAuthStateStore
 
 	// Pluggable hooks wired by sync/integration subsystems
 	pushEventHook   func(ctx context.Context, ev *Event) error
@@ -72,27 +76,38 @@ func NewService(opts Options) *Service {
 	if store == nil {
 		store = NewMemoryStore()
 	}
+	var ts auth.TurnstileVerifier
+	if opts.Config != nil && opts.Config.TurnstileEnabled() {
+		ts = auth.NewCloudflareTurnstileVerifier(opts.Config.TurnstileSecretKey, opts.Config.TurnstileVerifyURL, nil)
+	}
 	svc := &Service{
-		cfg:          opts.Config,
-		store:        store,
-		authSvc:      opts.AuthSvc,
-		authStore:    opts.AuthStore,
-		box:          opts.SecretBox,
-		commsSvc:     opts.CommsSvc,
-		broker:       opts.Broker,
-		notifySvc:    opts.NotifySvc,
-		mediaStore:   opts.MediaStore,
-		sched:        opts.Scheduler,
-		logger:       logger,
-		httpClient:   &http.Client{Timeout: 20 * time.Second},
-		nowFn:        func() time.Time { return time.Now().UTC() },
-		endpoints:    defaultEndpoints(),
-		gOAuthStates: newGoogleOAuthStateStore(),
+		cfg:            opts.Config,
+		store:          store,
+		authSvc:        opts.AuthSvc,
+		authStore:      opts.AuthStore,
+		box:            opts.SecretBox,
+		commsSvc:       opts.CommsSvc,
+		broker:         opts.Broker,
+		notifySvc:      opts.NotifySvc,
+		mediaStore:     opts.MediaStore,
+		sched:          opts.Scheduler,
+		logger:         logger,
+		httpClient:     &http.Client{Timeout: 20 * time.Second},
+		nowFn:          func() time.Time { return time.Now().UTC() },
+		bookingLimiter: security.NewIPRateLimiter(20, time.Minute),
+		turnstile:      ts,
+		endpoints:      defaultEndpoints(),
+		gOAuthStates:   newGoogleOAuthStateStore(),
 	}
 	svc.pushEventHook = svc.PushEventToGoogle
 	svc.deleteEventHook = svc.DeleteEventFromGoogle
 	svc.triggerSyncHook = svc.TriggerFullSync
 	return svc
+}
+
+// SetTurnstileVerifier overrides the Cloudflare Turnstile verifier for public booking (used in tests).
+func (s *Service) SetTurnstileVerifier(v auth.TurnstileVerifier) {
+	s.turnstile = v
 }
 
 // Store returns the underlying domain Store.
@@ -138,6 +153,11 @@ func (s *Service) Register(mux *http.ServeMux, mcpSrv *mcp.Server) {
 		// PR #2: Admin Google Calendar/Gmail OAuth + sync & M365 ICS feeds.
 		s.registerGoogleIntegrationRoutes(mux)
 		s.registerICSFeedRoutes(mux)
+
+		// PR #3: Public booking (/book/[slug]), scoped contributor portal & screenshot AI import.
+		s.registerBookingRoutes(mux)
+		s.registerContributorRoutes(mux)
+		s.registerImportRoutes(mux)
 	}
 	if s.sched != nil {
 		s.sched.Register(jobs.Job{
