@@ -279,8 +279,23 @@ func TestContributorBlockedFromHouseholdAPIAndMCP(t *testing.T) {
 		t.Fatalf("admin list events = %d, want 200", recAdmin.Code)
 	}
 
-	// Contributor MUST receive 403 Forbidden on household endpoints.
-	for _, ep := range []string{"/api/calendar/events", "/api/calendar/free-slots", "/api/calendar/triage"} {
+	// Collaborator (default availability_only) receives sanitized Busy-only block on /api/calendar/events
+	// (ZERO private title/details) and 403 Forbidden on household-only endpoints (/free-slots, /triage).
+	reqCollabEv := httptest.NewRequest(http.MethodGet, "/api/calendar/events", nil)
+	reqCollabEv.AddCookie(contribCookie)
+	recCollabEv := httptest.NewRecorder()
+	h.mux.ServeHTTP(recCollabEv, reqCollabEv)
+	if recCollabEv.Code != http.StatusOK {
+		t.Fatalf("collaborator GET /api/calendar/events = %d, want 200", recCollabEv.Code)
+	}
+	if strings.Contains(recCollabEv.Body.String(), "Private Family Dinner") {
+		t.Fatalf("SECURITY FAILURE: private event title leaked to availability_only collaborator: %s", recCollabEv.Body.String())
+	}
+	if !strings.Contains(recCollabEv.Body.String(), `"title":"Busy"`) {
+		t.Fatalf("expected Busy-only redacted block for availability_only collaborator, got: %s", recCollabEv.Body.String())
+	}
+
+	for _, ep := range []string{"/api/calendar/free-slots", "/api/calendar/triage"} {
 		req := httptest.NewRequest(http.MethodGet, ep, nil)
 		req.AddCookie(contribCookie)
 		rec := httptest.NewRecorder()

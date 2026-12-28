@@ -119,7 +119,7 @@ func (s *Service) registerMCPTools(mcpSrv *mcp.Server) {
 			if tz == "" {
 				tz = prof.Timezone
 			}
-			events, err := s.store.ListEvents(ctx, EventFilter{Start: start.Add(-24 * time.Hour), End: end.Add(24 * time.Hour)})
+			events, err := s.store.ListEvents(ctx, EventFilter{CalendarID: MainCalendarID, Start: start.Add(-24 * time.Hour), End: end.Add(24 * time.Hour)})
 			if err != nil {
 				return nil, err
 			}
@@ -371,11 +371,22 @@ func (s *Service) registerMCPTools(mcpSrv *mcp.Server) {
 			if t, err := time.Parse(time.RFC3339, strings.TrimSpace(in.End)); err == nil {
 				end = t.UTC()
 			}
+			var events []Event
+			if strings.TrimSpace(in.ContributorUserID) != "" {
+				events, _ = s.store.ListEvents(ctx, EventFilter{CalendarID: "cal_" + strings.TrimSpace(in.ContributorUserID), Start: start, End: end})
+			} else {
+				allEvs, _ := s.store.ListEvents(ctx, EventFilter{Start: start, End: end})
+				for _, ev := range allEvs {
+					if ev.CalendarID != "" && ev.CalendarID != MainCalendarID {
+						events = append(events, ev)
+					}
+				}
+			}
 			blocks, err := s.store.ListContributorAvailability(ctx, strings.TrimSpace(in.ContributorUserID), start, end)
 			if err != nil {
 				return nil, err
 			}
-			return map[string]any{"availability": blocks}, nil
+			return map[string]any{"collaborator_events": events, "availability": blocks}, nil
 		},
 	})
 

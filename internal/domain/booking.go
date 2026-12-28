@@ -266,10 +266,12 @@ func (s *Service) handlePublicBookingSlots(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	// Merge ALL busy household events (local + Google + M365 busy + babysitter + existing bookings).
+	// Merge Main Shared Calendar busy events ONLY (local + Google + M365 busy + existing bookings;
+	// never expose event titles and never mix unrelated collaborator personal calendars).
 	events, err := s.store.ListEvents(r.Context(), EventFilter{
-		Start: rangeStart.Add(-24 * time.Hour),
-		End:   rangeEnd.Add(24 * time.Hour),
+		CalendarID: MainCalendarID,
+		Start:      rangeStart.Add(-24 * time.Hour),
+		End:        rangeEnd.Add(24 * time.Hour),
 	})
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "compute_slots_failed"})
@@ -355,8 +357,9 @@ func (s *Service) handlePublicCreateBooking(w http.ResponseWriter, r *http.Reque
 	defer s.bookingMu.Unlock()
 
 	events, err := s.store.ListEvents(r.Context(), EventFilter{
-		Start: startAt.Add(-24 * time.Hour),
-		End:   endAt.Add(24 * time.Hour),
+		CalendarID: MainCalendarID,
+		Start:      startAt.Add(-24 * time.Hour),
+		End:        endAt.Add(24 * time.Hour),
 	})
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "conflict_check_failed"})
@@ -378,16 +381,18 @@ func (s *Service) handlePublicCreateBooking(w http.ResponseWriter, r *http.Reque
 	evTitle := fmt.Sprintf("%s — %s", link.Title, guestName)
 	evDesc := fmt.Sprintf("Booked by %s (%s)\n%s", guestName, guestEmail, strings.TrimSpace(req.GuestNotes))
 	createdEv, err := s.store.CreateEvent(r.Context(), &Event{
-		Title:       evTitle,
-		Description: strings.TrimSpace(evDesc),
-		StartAt:     startAt,
-		EndAt:       endAt,
-		Timezone:    link.Timezone,
-		Source:      SourceBooking,
-		Visibility:  VisibilityHousehold,
-		OwnerUserID: link.OwnerUserID,
-		CreatedBy:   "guest:" + guestEmail,
-		Status:      status,
+		CalendarID:      MainCalendarID,
+		Title:           evTitle,
+		Description:     strings.TrimSpace(evDesc),
+		StartAt:         startAt,
+		EndAt:           endAt,
+		Timezone:        link.Timezone,
+		Source:          SourceBooking,
+		Visibility:      VisibilityHousehold,
+		ShareVisibility: ShareVisibilityInherit,
+		OwnerUserID:     link.OwnerUserID,
+		CreatedBy:       "guest:" + guestEmail,
+		Status:          status,
 		Metadata: map[string]any{
 			"booking_slug": link.Slug,
 			"guest_name":   guestName,

@@ -612,6 +612,7 @@ func (s *Service) SyncICSFeed(ctx context.Context, feedID string) (int, error) {
 		desc := ""
 		loc := ""
 		vis := VisibilityBusyOnly
+		shareVis := ShareVisibilityAvailabilityOnly
 		if feed.PrivacyMode == PrivacyModeFullTitle {
 			if strings.TrimSpace(ev.Title) != "" {
 				title = ev.Title
@@ -619,20 +620,23 @@ func (s *Service) SyncICSFeed(ctx context.Context, feedID string) (int, error) {
 			desc = ev.Description
 			loc = ev.Location
 			vis = VisibilityHousehold
+			shareVis = ShareVisibilityInherit
 		}
 		created, err := s.store.CreateEvent(ctx, &Event{
-			Title:       title,
-			Description: desc,
-			Location:    loc,
-			StartAt:     ev.StartAt.UTC(),
-			EndAt:       ev.EndAt.UTC(),
-			AllDay:      ev.AllDay,
-			Timezone:    ev.Timezone,
-			Source:      SourceM365Busy,
-			Visibility:  vis,
-			ICSFeedID:   feed.ID,
-			CreatedBy:   feed.CreatedBy,
-			Status:      EventStatusConfirmed,
+			CalendarID:      MainCalendarID,
+			Title:           title,
+			Description:     desc,
+			Location:        loc,
+			StartAt:         ev.StartAt.UTC(),
+			EndAt:           ev.EndAt.UTC(),
+			AllDay:          ev.AllDay,
+			Timezone:        ev.Timezone,
+			Source:          SourceM365Busy,
+			Visibility:      vis,
+			ShareVisibility: shareVis,
+			ICSFeedID:       feed.ID,
+			CreatedBy:       feed.CreatedBy,
+			Status:          EventStatusConfirmed,
 			Metadata: map[string]any{
 				"ics_feed_name": feed.Name,
 				"ics_uid":       ev.ExternalID,

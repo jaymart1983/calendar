@@ -10,13 +10,9 @@
   const isPublicBookingRoute = $derived(page.url.pathname.startsWith('/book/'));
 
   const navItems = $derived.by<NavItem[]>(() => {
-    if (calendarStore.isContributor) {
+    if (calendarStore.isCollaborator) {
       return [
-        {
-          href: '/contributor',
-          label: 'My Schedule',
-          badge: calendarStore.calMe?.pending_shifts || undefined
-        },
+        { href: '/', label: 'Calendar' },
         { href: '/import', label: 'AI Import' },
         { href: '/settings', label: 'Settings' }
       ];

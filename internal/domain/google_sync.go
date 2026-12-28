@@ -771,6 +771,7 @@ func (s *Service) SyncGoogleCalendar(ctx context.Context) (int, error) {
 			_, _ = s.store.UpdateEvent(ctx, existing)
 		} else {
 			_, _ = s.store.CreateEvent(ctx, &Event{
+				CalendarID:         MainCalendarID,
 				Title:              title,
 				Description:        item.Description,
 				Location:           item.Location,
@@ -781,6 +782,7 @@ func (s *Service) SyncGoogleCalendar(ctx context.Context) (int, error) {
 				RRule:              rrule,
 				Source:             SourceGoogle,
 				Visibility:         VisibilityHousehold,
+				ShareVisibility:    ShareVisibilityInherit,
 				ExternalID:         item.ID,
 				ExternalETag:       item.ETag,
 				ExternalCalendarID: g.SelectedCalendarID,
@@ -889,7 +891,7 @@ func (s *Service) ScanGmailForScheduleItems(ctx context.Context) (int, error) {
 		}
 	}
 
-	allEvents, _ := s.store.ListEvents(ctx, EventFilter{})
+	allEvents, _ := s.store.ListEvents(ctx, EventFilter{CalendarID: MainCalendarID})
 	tz := "America/Chicago"
 	if prof, err := s.store.GetProfileByUserID(ctx, g.UserID); err == nil && prof.Timezone != "" {
 		tz = prof.Timezone

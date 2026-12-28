@@ -53,9 +53,9 @@ func (s *Service) handleImportParse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Only household users receive household conflict annotations (contributors NEVER see household events!).
+	// Only household users receive household conflict annotations (collaborators NEVER see private household details!).
 	if prof.IsHousehold() {
-		allEvents, _ := s.store.ListEvents(r.Context(), EventFilter{})
+		allEvents, _ := s.store.ListEvents(r.Context(), EventFilter{CalendarID: MainCalendarID})
 		for i := range candidates {
 			st, err1 := time.Parse(time.RFC3339, strings.TrimSpace(candidates[i].StartAt))
 			en, err2 := time.Parse(time.RFC3339, strings.TrimSpace(candidates[i].EndAt))
@@ -65,10 +65,14 @@ func (s *Service) handleImportParse(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	target := "main_calendar"
+	if prof.IsContributor() {
+		target = "collaborator_calendar"
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"items":    candidates,
 		"timezone": tz,
-		"target":   map[bool]string{true: "contributor_availability", false: "household_events"}[prof.IsContributor()],
+		"target":   target,
 	})
 }
 
@@ -86,68 +90,66 @@ func (s *Service) handleImportCommit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// STRICT scoping: contributors commit ONLY to their own calendar.contributor_availability!
+	// STRICT scoping: collaborators commit EXCLUSIVELY to their own separate collaborator calendar
+	// (never mixing into Main Shared Calendar or pushing to shared Google Calendar).
 	if prof.IsContributor() {
-		createdBlocks := make([]*ContributorAvailability, 0, len(req.Items))
+		ownCal, err := s.ensureCollaboratorCalendar(r.Context(), prof)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "ensure_calendar_failed"})
+			return
+		}
+		createdEvents := make([]*Event, 0, len(req.Items))
 		for _, it := range req.Items {
-			st, err1 := time.Parse(time.RFC3339, strings.TrimSpace(it.StartAt))
-			en, err2 := time.Parse(time.RFC3339, strings.TrimSpace(it.EndAt))
-			if err1 != nil || err2 != nil || en.Before(st) {
-				continue
-			}
-			kind := strings.TrimSpace(it.Kind)
-			if kind != "available" && kind != "unavailable" && kind != "class" {
-				kind = "class"
-			}
-			title := strings.TrimSpace(it.Title)
-			if title == "" {
-				title = "Scheduled Block"
-			}
-			blk, err := s.store.CreateContributorAvailability(r.Context(), &ContributorAvailability{
-				ContributorUserID: prof.UserID,
-				ContributorName:   prof.DisplayName,
-				Title:             title,
-				Kind:              kind,
-				StartAt:           st.UTC(),
-				EndAt:             en.UTC(),
-				RRule:             strings.TrimSpace(it.RRule),
-				Source:            "ai_screenshot",
-				Notes:             strings.TrimSpace(it.Description),
+			ev, err := s.createCollaboratorEvent(r.Context(), prof, eventWriteRequest{
+				CalendarID:  ownCal.ID,
+				Title:       it.Title,
+				Description: it.Description,
+				Location:    it.Location,
+				StartAt:     it.StartAt,
+				EndAt:       it.EndAt,
+				AllDay:      it.AllDay,
+				Timezone:    prof.Timezone,
+				RRule:       it.RRule,
+				Source:      SourceAIScreenshot,
 			})
-			if err == nil && blk != nil {
-				createdBlocks = append(createdBlocks, blk)
+			if err == nil && ev != nil {
+				createdEvents = append(createdEvents, ev)
 			}
 		}
 		writeJSON(w, http.StatusCreated, map[string]any{
-			"target": "contributor_availability",
-			"blocks": createdBlocks,
-			"count":  len(createdBlocks),
+			"target":      "collaborator_calendar",
+			"calendar_id": ownCal.ID,
+			"events":      createdEvents,
+			"count":       len(createdEvents),
 		})
 		return
 	}
 
-	// Household users commit to calendar.events (source='ai_screenshot') + push to shared Google Calendar.
+	// Household users commit to Main Shared Calendar (source='ai_screenshot') + push to shared Google Calendar.
 	createdEvents := make([]*Event, 0, len(req.Items))
 	for _, it := range req.Items {
 		ev, err := s.createHouseholdEvent(r.Context(), prof, eventWriteRequest{
-			Title:       it.Title,
-			Description: it.Description,
-			Location:    it.Location,
-			StartAt:     it.StartAt,
-			EndAt:       it.EndAt,
-			AllDay:      it.AllDay,
-			Timezone:    prof.Timezone,
-			RRule:       it.RRule,
-			Source:      SourceAIScreenshot,
+			CalendarID:      MainCalendarID,
+			Title:           it.Title,
+			Description:     it.Description,
+			Location:        it.Location,
+			StartAt:         it.StartAt,
+			EndAt:           it.EndAt,
+			AllDay:          it.AllDay,
+			Timezone:        prof.Timezone,
+			RRule:           it.RRule,
+			Source:          SourceAIScreenshot,
+			ShareVisibility: ShareVisibilityInherit,
 		})
 		if err == nil && ev != nil {
 			createdEvents = append(createdEvents, ev)
 		}
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"target": "household_events",
-		"events": createdEvents,
-		"count":  len(createdEvents),
+		"target":      "main_calendar",
+		"calendar_id": MainCalendarID,
+		"events":      createdEvents,
+		"count":       len(createdEvents),
 	})
 }
 
