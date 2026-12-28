@@ -52,9 +52,11 @@ type Service struct {
 	httpClient *http.Client
 	nowFn      func() time.Time
 
-	inviteMu sync.Mutex
+	inviteMu     sync.Mutex
+	endpoints    ExternalEndpoints
+	gOAuthStates *googleOAuthStateStore
 
-	// Pluggable hooks wired by sync/integration subsystems (PR #2)
+	// Pluggable hooks wired by sync/integration subsystems
 	pushEventHook   func(ctx context.Context, ev *Event) error
 	deleteEventHook func(ctx context.Context, ev *Event) error
 	triggerSyncHook func(ctx context.Context) (map[string]any, error)
@@ -70,21 +72,27 @@ func NewService(opts Options) *Service {
 	if store == nil {
 		store = NewMemoryStore()
 	}
-	return &Service{
-		cfg:        opts.Config,
-		store:      store,
-		authSvc:    opts.AuthSvc,
-		authStore:  opts.AuthStore,
-		box:        opts.SecretBox,
-		commsSvc:   opts.CommsSvc,
-		broker:     opts.Broker,
-		notifySvc:  opts.NotifySvc,
-		mediaStore: opts.MediaStore,
-		sched:      opts.Scheduler,
-		logger:     logger,
-		httpClient: &http.Client{Timeout: 20 * time.Second},
-		nowFn:      func() time.Time { return time.Now().UTC() },
+	svc := &Service{
+		cfg:          opts.Config,
+		store:        store,
+		authSvc:      opts.AuthSvc,
+		authStore:    opts.AuthStore,
+		box:          opts.SecretBox,
+		commsSvc:     opts.CommsSvc,
+		broker:       opts.Broker,
+		notifySvc:    opts.NotifySvc,
+		mediaStore:   opts.MediaStore,
+		sched:        opts.Scheduler,
+		logger:       logger,
+		httpClient:   &http.Client{Timeout: 20 * time.Second},
+		nowFn:        func() time.Time { return time.Now().UTC() },
+		endpoints:    defaultEndpoints(),
+		gOAuthStates: newGoogleOAuthStateStore(),
 	}
+	svc.pushEventHook = svc.PushEventToGoogle
+	svc.deleteEventHook = svc.DeleteEventFromGoogle
+	svc.triggerSyncHook = svc.TriggerFullSync
+	return svc
 }
 
 // Store returns the underlying domain Store.
@@ -126,6 +134,42 @@ func (s *Service) Register(mux *http.ServeMux, mcpSrv *mcp.Server) {
 
 		// Server-side fallback for PWA share_target when Service Worker is not yet active.
 		mux.HandleFunc("POST /share-target", s.handleShareTargetFallback)
+
+		// PR #2: Admin Google Calendar/Gmail OAuth + sync & M365 ICS feeds.
+		s.registerGoogleIntegrationRoutes(mux)
+		s.registerICSFeedRoutes(mux)
+	}
+	if s.sched != nil {
+		s.sched.Register(jobs.Job{
+			Name:     "google-calendar-sync",
+			Interval: 10 * time.Minute,
+			Run: func(ctx context.Context) error {
+				_, err := s.SyncGoogleCalendar(ctx)
+				if errors.Is(err, ErrNotFound) {
+					return nil
+				}
+				return err
+			},
+		})
+		s.sched.Register(jobs.Job{
+			Name:     "gmail-ai-triage",
+			Interval: 15 * time.Minute,
+			Run: func(ctx context.Context) error {
+				_, err := s.ScanGmailForScheduleItems(ctx)
+				if errors.Is(err, ErrNotFound) {
+					return nil
+				}
+				return err
+			},
+		})
+		s.sched.Register(jobs.Job{
+			Name:     "ics-feeds-sync",
+			Interval: 15 * time.Minute,
+			Run: func(ctx context.Context) error {
+				_, err := s.SyncAllICSFeeds(ctx)
+				return err
+			},
+		})
 	}
 	if mcpSrv != nil {
 		s.registerMCPTools(mcpSrv)
