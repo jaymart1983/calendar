@@ -1,0 +1,65 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: calendar
+      POSTGRES_USER: calendar_owner
+      POSTGRES_PASSWORD: ${CALENDAR_DB_PASSWORD:?}
+    volumes:
+      - /mnt/cache/appdata/calendar/pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U calendar_owner -d calendar"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  app:
+    image: ghcr.io/jaymart1983/calendar:main
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp
+    environment:
+      APP_SLUG: calendar
+      APP_NAME: "Calendar"
+      APP_PUBLIC_ORIGIN: ${CALENDAR_APP_URL:?}
+      APP_SESSION_KEY: ${CALENDAR_SESSION_SECRET:?}
+      CALENDAR_TOKEN_ENCRYPTION_KEY: ${CALENDAR_TOKEN_ENCRYPTION_KEY:?}
+      GOOGLE_CLIENT_ID: ${HOMELAB_GOOGLE_CLIENT_ID:?}
+      GOOGLE_CLIENT_SECRET: ${HOMELAB_GOOGLE_CLIENT_SECRET:?}
+      AUTH_ALLOWED_EMAILS: ${CALENDAR_AUTH_ALLOWED_EMAILS:?}
+      AUTH_ADMIN_EMAILS: ${CALENDAR_AUTH_ADMIN_EMAILS:?}
+      AUTH_PASSWORD_ENABLED: ${CALENDAR_AUTH_PASSWORD_ENABLED:-true}
+      AUTH_ALLOW_PUBLIC_SIGNUP: ${CALENDAR_AUTH_ALLOW_PUBLIC_SIGNUP:-false}
+      AUTH_DEFAULT_ROLE: ${CALENDAR_AUTH_DEFAULT_ROLE:-member}
+      AUTH_PROFILE_FIELDS: ${CALENDAR_AUTH_PROFILE_FIELDS:-timezone,phone}
+      AUTH_SESSION_DAYS: ${CALENDAR_AUTH_SESSION_DAYS:-60}
+      AUTH_SSO_TRUSTED_ISSUERS: ${CALENDAR_AUTH_SSO_TRUSTED_ISSUERS:-}
+      TURNSTILE_SITE_KEY: ${CALENDAR_TURNSTILE_SITE_KEY:-}
+      TURNSTILE_SECRET_KEY: ${CALENDAR_TURNSTILE_SECRET_KEY:-}
+      MCP_GATEWAY_ISSUER: ${CALENDAR_MCP_GATEWAY_ISSUER:-}
+      DATABASE_URL: postgres://calendar_app:${CALENDAR_DB_APP_PASSWORD:?}@db:5432/calendar?sslmode=disable
+      GEMINI_API_KEY: ${CALENDAR_GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${CALENDAR_GEMINI_MODEL:-gemini-2.5-flash}
+      COMMS_EMAIL_PROVIDER: ${CALENDAR_COMMS_EMAIL_PROVIDER:-telnyx}
+      TELNYX_API_KEY: ${CALENDAR_TELNYX_API_KEY:-}
+      TELNYX_FROM_EMAIL: ${CALENDAR_TELNYX_FROM_EMAIL:-}
+      VAPID_PUBLIC_KEY: ${CALENDAR_VAPID_PUBLIC_KEY:-}
+      VAPID_PRIVATE_KEY: ${CALENDAR_VAPID_PRIVATE_KEY:-}
+      VAPID_SUBJECT: ${CALENDAR_VAPID_SUBJECT:-}
+      MEDIA_DIR: /data/media
+    volumes:
+      - /mnt/main/data/calendar:/data/media
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    depends_on:
+      - app
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CALENDAR_CLOUDFLARE_TUNNEL_TOKEN:?}
