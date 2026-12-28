@@ -1,0 +1,991 @@
+package domain
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// PostgresStore implements Store backed by PostgreSQL 16 (calendar schema).
+type PostgresStore struct {
+	pool *pgxpool.Pool
+}
+
+// NewPostgresStore creates a Postgres-backed domain Store.
+func NewPostgresStore(pool *pgxpool.Pool) *PostgresStore {
+	return &PostgresStore{pool: pool}
+}
+
+func (s *PostgresStore) UpsertProfile(ctx context.Context, p *Profile) (*Profile, error) {
+	email := strings.ToLower(strings.TrimSpace(p.Email))
+	if email == "" {
+		return nil, ErrInvalidInput
+	}
+	uid := strings.TrimSpace(p.UserID)
+	if uid == "" {
+		uid = newID("usr")
+	}
+	role := p.DomainRole
+	if role == "" {
+		role = RoleMember
+	}
+	tz := p.Timezone
+	if tz == "" {
+		tz = "America/Chicago"
+	}
+	color := p.Color
+	if color == "" {
+		color = "#2563eb"
+	}
+	var out Profile
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO calendar.profiles (user_id, email, display_name, domain_role, timezone, color, invited_by, active)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		ON CONFLICT (email) DO UPDATE SET
+			user_id = CASE WHEN EXCLUDED.user_id <> '' THEN EXCLUDED.user_id ELSE calendar.profiles.user_id END,
+			display_name = CASE WHEN EXCLUDED.display_name <> '' THEN EXCLUDED.display_name ELSE calendar.profiles.display_name END,
+			domain_role = EXCLUDED.domain_role,
+			timezone = EXCLUDED.timezone,
+			color = EXCLUDED.color,
+			active = EXCLUDED.active,
+			updated_at = NOW()
+		RETURNING user_id, email, display_name, domain_role, timezone, color, invited_by, active, created_at, updated_at
+	`, uid, email, p.DisplayName, role, tz, color, p.InvitedBy, p.Active).Scan(
+		&out.UserID, &out.Email, &out.DisplayName, &out.DomainRole,
+		&out.Timezone, &out.Color, &out.InvitedBy, &out.Active, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (s *PostgresStore) GetProfileByUserID(ctx context.Context, userID string) (*Profile, error) {
+	var out Profile
+	err := s.pool.QueryRow(ctx, `
+		SELECT user_id, email, display_name, domain_role, timezone, color, invited_by, active, created_at, updated_at
+		FROM calendar.profiles WHERE user_id = $1
+	`, userID).Scan(
+		&out.UserID, &out.Email, &out.DisplayName, &out.DomainRole,
+		&out.Timezone, &out.Color, &out.InvitedBy, &out.Active, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (s *PostgresStore) GetProfileByEmail(ctx context.Context, email string) (*Profile, error) {
+	var out Profile
+	err := s.pool.QueryRow(ctx, `
+		SELECT user_id, email, display_name, domain_role, timezone, color, invited_by, active, created_at, updated_at
+		FROM calendar.profiles WHERE email = $1
+	`, strings.ToLower(strings.TrimSpace(email))).Scan(
+		&out.UserID, &out.Email, &out.DisplayName, &out.DomainRole,
+		&out.Timezone, &out.Color, &out.InvitedBy, &out.Active, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (s *PostgresStore) ListProfiles(ctx context.Context, domainRole string) ([]Profile, error) {
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if domainRole != "" {
+		rows, err = s.pool.Query(ctx, `
+			SELECT user_id, email, display_name, domain_role, timezone, color, invited_by, active, created_at, updated_at
+			FROM calendar.profiles WHERE domain_role = $1 ORDER BY email ASC
+		`, domainRole)
+	} else {
+		rows, err = s.pool.Query(ctx, `
+			SELECT user_id, email, display_name, domain_role, timezone, color, invited_by, active, created_at, updated_at
+			FROM calendar.profiles ORDER BY email ASC
+		`)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Profile
+	for rows.Next() {
+		var p Profile
+		if err := rows.Scan(&p.UserID, &p.Email, &p.DisplayName, &p.DomainRole, &p.Timezone, &p.Color, &p.InvitedBy, &p.Active, &p.CreatedAt, &p.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) CreateEvent(ctx context.Context, ev *Event) (*Event, error) {
+	id := ev.ID
+	if id == "" {
+		id = newID("evt")
+	}
+	metaBytes, _ := json.Marshal(ev.Metadata)
+	if len(metaBytes) == 0 || string(metaBytes) == "null" {
+		metaBytes = []byte("{}")
+	}
+	source := ev.Source
+	if source == "" {
+		source = SourceLocal
+	}
+	vis := ev.Visibility
+	if vis == "" {
+		vis = VisibilityHousehold
+	}
+	status := ev.Status
+	if status == "" {
+		status = EventStatusConfirmed
+	}
+	tz := ev.Timezone
+	if tz == "" {
+		tz = "America/Chicago"
+	}
+	var out Event
+	var rawMeta []byte
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO calendar.events (
+			id, title, description, location, start_at, end_at, all_day, timezone, rrule,
+			source, visibility, external_id, external_etag, external_calendar_id, ics_feed_id,
+			owner_user_id, created_by, status, metadata
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+		RETURNING id, title, description, location, start_at, end_at, all_day, timezone, rrule,
+		          source, visibility, external_id, external_etag, external_calendar_id, ics_feed_id,
+		          owner_user_id, created_by, status, metadata, created_at, updated_at
+	`, id, ev.Title, ev.Description, ev.Location, ev.StartAt.UTC(), ev.EndAt.UTC(), ev.AllDay, tz, ev.RRule,
+		source, vis, ev.ExternalID, ev.ExternalETag, ev.ExternalCalendarID, ev.ICSFeedID,
+		ev.OwnerUserID, ev.CreatedBy, status, metaBytes,
+	).Scan(
+		&out.ID, &out.Title, &out.Description, &out.Location, &out.StartAt, &out.EndAt, &out.AllDay, &out.Timezone, &out.RRule,
+		&out.Source, &out.Visibility, &out.ExternalID, &out.ExternalETag, &out.ExternalCalendarID, &out.ICSFeedID,
+		&out.OwnerUserID, &out.CreatedBy, &out.Status, &rawMeta, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal(rawMeta, &out.Metadata)
+	return &out, nil
+}
+
+func (s *PostgresStore) UpdateEvent(ctx context.Context, ev *Event) (*Event, error) {
+	metaBytes, _ := json.Marshal(ev.Metadata)
+	if len(metaBytes) == 0 || string(metaBytes) == "null" {
+		metaBytes = []byte("{}")
+	}
+	var out Event
+	var rawMeta []byte
+	err := s.pool.QueryRow(ctx, `
+		UPDATE calendar.events SET
+			title=$2, description=$3, location=$4, start_at=$5, end_at=$6, all_day=$7, timezone=$8, rrule=$9,
+			source=$10, visibility=$11, external_id=$12, external_etag=$13, external_calendar_id=$14, ics_feed_id=$15,
+			status=$16, metadata=$17, updated_at=NOW()
+		WHERE id=$1
+		RETURNING id, title, description, location, start_at, end_at, all_day, timezone, rrule,
+		          source, visibility, external_id, external_etag, external_calendar_id, ics_feed_id,
+		          owner_user_id, created_by, status, metadata, created_at, updated_at
+	`, ev.ID, ev.Title, ev.Description, ev.Location, ev.StartAt.UTC(), ev.EndAt.UTC(), ev.AllDay, ev.Timezone, ev.RRule,
+		ev.Source, ev.Visibility, ev.ExternalID, ev.ExternalETag, ev.ExternalCalendarID, ev.ICSFeedID,
+		ev.Status, metaBytes,
+	).Scan(
+		&out.ID, &out.Title, &out.Description, &out.Location, &out.StartAt, &out.EndAt, &out.AllDay, &out.Timezone, &out.RRule,
+		&out.Source, &out.Visibility, &out.ExternalID, &out.ExternalETag, &out.ExternalCalendarID, &out.ICSFeedID,
+		&out.OwnerUserID, &out.CreatedBy, &out.Status, &rawMeta, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal(rawMeta, &out.Metadata)
+	return &out, nil
+}
+
+func (s *PostgresStore) GetEvent(ctx context.Context, id string) (*Event, error) {
+	var out Event
+	var rawMeta []byte
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, title, description, location, start_at, end_at, all_day, timezone, rrule,
+		       source, visibility, external_id, external_etag, external_calendar_id, ics_feed_id,
+		       owner_user_id, created_by, status, metadata, created_at, updated_at
+		FROM calendar.events WHERE id=$1
+	`, id).Scan(
+		&out.ID, &out.Title, &out.Description, &out.Location, &out.StartAt, &out.EndAt, &out.AllDay, &out.Timezone, &out.RRule,
+		&out.Source, &out.Visibility, &out.ExternalID, &out.ExternalETag, &out.ExternalCalendarID, &out.ICSFeedID,
+		&out.OwnerUserID, &out.CreatedBy, &out.Status, &rawMeta, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal(rawMeta, &out.Metadata)
+	return &out, nil
+}
+
+func (s *PostgresStore) GetEventByExternalID(ctx context.Context, calendarID, externalID string) (*Event, error) {
+	var out Event
+	var rawMeta []byte
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, title, description, location, start_at, end_at, all_day, timezone, rrule,
+		       source, visibility, external_id, external_etag, external_calendar_id, ics_feed_id,
+		       owner_user_id, created_by, status, metadata, created_at, updated_at
+		FROM calendar.events
+		WHERE external_id = $1 AND ($2 = '' OR external_calendar_id = $2)
+		LIMIT 1
+	`, externalID, calendarID).Scan(
+		&out.ID, &out.Title, &out.Description, &out.Location, &out.StartAt, &out.EndAt, &out.AllDay, &out.Timezone, &out.RRule,
+		&out.Source, &out.Visibility, &out.ExternalID, &out.ExternalETag, &out.ExternalCalendarID, &out.ICSFeedID,
+		&out.OwnerUserID, &out.CreatedBy, &out.Status, &rawMeta, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal(rawMeta, &out.Metadata)
+	return &out, nil
+}
+
+func (s *PostgresStore) ListEvents(ctx context.Context, filter EventFilter) ([]Event, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, title, description, location, start_at, end_at, all_day, timezone, rrule,
+		       source, visibility, external_id, external_etag, external_calendar_id, ics_feed_id,
+		       owner_user_id, created_by, status, metadata, created_at, updated_at
+		FROM calendar.events
+		WHERE ($1::bool OR status <> 'cancelled')
+		  AND ($2 = '' OR source = $2)
+		  AND ($3 = '' OR ics_feed_id = $3)
+		  AND (rrule <> '' OR (($4::timestamptz IS NULL OR end_at >= $4) AND ($5::timestamptz IS NULL OR start_at < $5)))
+		ORDER BY start_at ASC
+	`, filter.IncludeCancelled, filter.Source, filter.ICSFeedID, nullTime(filter.Start), nullTime(filter.End))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Event
+	for rows.Next() {
+		var ev Event
+		var rawMeta []byte
+		if err := rows.Scan(
+			&ev.ID, &ev.Title, &ev.Description, &ev.Location, &ev.StartAt, &ev.EndAt, &ev.AllDay, &ev.Timezone, &ev.RRule,
+			&ev.Source, &ev.Visibility, &ev.ExternalID, &ev.ExternalETag, &ev.ExternalCalendarID, &ev.ICSFeedID,
+			&ev.OwnerUserID, &ev.CreatedBy, &ev.Status, &rawMeta, &ev.CreatedAt, &ev.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal(rawMeta, &ev.Metadata)
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) DeleteEvent(ctx context.Context, id string) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM calendar.events WHERE id=$1`, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *PostgresStore) DeleteEventsByICSFeed(ctx context.Context, feedID string) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM calendar.events WHERE ics_feed_id=$1`, feedID)
+	return err
+}
+
+func (s *PostgresStore) UpsertGoogleIntegration(ctx context.Context, g *GoogleIntegration) (*GoogleIntegration, error) {
+	id := g.ID
+	if id == "" {
+		id = newID("gint")
+	}
+	var out GoogleIntegration
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO calendar.google_integrations (
+			id, user_id, google_email, encrypted_refresh_token, encrypted_access_token, token_expiry,
+			selected_calendar_id, selected_calendar_name, sync_token, gmail_enabled, gmail_last_checked_at,
+			last_sync_at, last_error
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+		ON CONFLICT (user_id) DO UPDATE SET
+			google_email = EXCLUDED.google_email,
+			encrypted_refresh_token = CASE WHEN EXCLUDED.encrypted_refresh_token <> '' THEN EXCLUDED.encrypted_refresh_token ELSE calendar.google_integrations.encrypted_refresh_token END,
+			encrypted_access_token = EXCLUDED.encrypted_access_token,
+			token_expiry = EXCLUDED.token_expiry,
+			selected_calendar_id = EXCLUDED.selected_calendar_id,
+			selected_calendar_name = EXCLUDED.selected_calendar_name,
+			sync_token = EXCLUDED.sync_token,
+			gmail_enabled = EXCLUDED.gmail_enabled,
+			gmail_last_checked_at = EXCLUDED.gmail_last_checked_at,
+			last_sync_at = EXCLUDED.last_sync_at,
+			last_error = EXCLUDED.last_error,
+			updated_at = NOW()
+		RETURNING id, user_id, google_email, encrypted_refresh_token, encrypted_access_token, token_expiry,
+		          selected_calendar_id, selected_calendar_name, sync_token, gmail_enabled, gmail_last_checked_at,
+		          last_sync_at, last_error, created_at, updated_at
+	`, id, g.UserID, g.GoogleEmail, g.EncryptedRefreshToken, g.EncryptedAccessToken, g.TokenExpiry,
+		g.SelectedCalendarID, g.SelectedCalendarName, g.SyncToken, g.GmailEnabled, g.GmailLastCheckedAt,
+		g.LastSyncAt, g.LastError,
+	).Scan(
+		&out.ID, &out.UserID, &out.GoogleEmail, &out.EncryptedRefreshToken, &out.EncryptedAccessToken, &out.TokenExpiry,
+		&out.SelectedCalendarID, &out.SelectedCalendarName, &out.SyncToken, &out.GmailEnabled, &out.GmailLastCheckedAt,
+		&out.LastSyncAt, &out.LastError, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (s *PostgresStore) GetActiveGoogleIntegration(ctx context.Context) (*GoogleIntegration, error) {
+	var out GoogleIntegration
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, user_id, google_email, encrypted_refresh_token, encrypted_access_token, token_expiry,
+		       selected_calendar_id, selected_calendar_name, sync_token, gmail_enabled, gmail_last_checked_at,
+		       last_sync_at, last_error, created_at, updated_at
+		FROM calendar.google_integrations ORDER BY updated_at DESC LIMIT 1
+	`).Scan(
+		&out.ID, &out.UserID, &out.GoogleEmail, &out.EncryptedRefreshToken, &out.EncryptedAccessToken, &out.TokenExpiry,
+		&out.SelectedCalendarID, &out.SelectedCalendarName, &out.SyncToken, &out.GmailEnabled, &out.GmailLastCheckedAt,
+		&out.LastSyncAt, &out.LastError, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (s *PostgresStore) DeleteGoogleIntegration(ctx context.Context, userID string) error {
+	if userID == "" {
+		_, err := s.pool.Exec(ctx, `DELETE FROM calendar.google_integrations`)
+		return err
+	}
+	_, err := s.pool.Exec(ctx, `DELETE FROM calendar.google_integrations WHERE user_id=$1`, userID)
+	return err
+}
+
+func (s *PostgresStore) UpsertTriageItem(ctx context.Context, item *TriageItem) (*TriageItem, error) {
+	id := item.ID
+	if id == "" {
+		id = newID("trg")
+	}
+	status := item.Status
+	if status == "" {
+		status = TriageStatusPending
+	}
+	var out TriageItem
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO calendar.ai_triage_items (
+			id, source, source_ref, source_subject, source_snippet, title, description, location,
+			start_at, end_at, all_day, timezone, confidence, conflict_warning, status, approved_event_id, created_by
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+		ON CONFLICT (source, source_ref) WHERE source_ref <> '' DO UPDATE SET
+			updated_at = calendar.ai_triage_items.updated_at
+		RETURNING id, source, source_ref, source_subject, source_snippet, title, description, location,
+		          start_at, end_at, all_day, timezone, confidence, conflict_warning, status, approved_event_id,
+		          created_by, created_at, updated_at
+	`, id, item.Source, item.SourceRef, item.SourceSubject, item.SourceSnippet, item.Title, item.Description, item.Location,
+		item.StartAt.UTC(), item.EndAt.UTC(), item.AllDay, item.Timezone, item.Confidence, item.ConflictWarning,
+		status, item.ApprovedEventID, item.CreatedBy,
+	).Scan(
+		&out.ID, &out.Source, &out.SourceRef, &out.SourceSubject, &out.SourceSnippet, &out.Title, &out.Description, &out.Location,
+		&out.StartAt, &out.EndAt, &out.AllDay, &out.Timezone, &out.Confidence, &out.ConflictWarning,
+		&out.Status, &out.ApprovedEventID, &out.CreatedBy, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (s *PostgresStore) GetTriageItem(ctx context.Context, id string) (*TriageItem, error) {
+	var out TriageItem
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, source, source_ref, source_subject, source_snippet, title, description, location,
+		       start_at, end_at, all_day, timezone, confidence, conflict_warning, status, approved_event_id,
+		       created_by, created_at, updated_at
+		FROM calendar.ai_triage_items WHERE id=$1
+	`, id).Scan(
+		&out.ID, &out.Source, &out.SourceRef, &out.SourceSubject, &out.SourceSnippet, &out.Title, &out.Description, &out.Location,
+		&out.StartAt, &out.EndAt, &out.AllDay, &out.Timezone, &out.Confidence, &out.ConflictWarning,
+		&out.Status, &out.ApprovedEventID, &out.CreatedBy, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (s *PostgresStore) ListTriageItems(ctx context.Context, status string) ([]TriageItem, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, source, source_ref, source_subject, source_snippet, title, description, location,
+		       start_at, end_at, all_day, timezone, confidence, conflict_warning, status, approved_event_id,
+		       created_by, created_at, updated_at
+		FROM calendar.ai_triage_items
+		WHERE ($1 = '' OR status = $1)
+		ORDER BY start_at ASC
+	`, status)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []TriageItem
+	for rows.Next() {
+		var it TriageItem
+		if err := rows.Scan(
+			&it.ID, &it.Source, &it.SourceRef, &it.SourceSubject, &it.SourceSnippet, &it.Title, &it.Description, &it.Location,
+			&it.StartAt, &it.EndAt, &it.AllDay, &it.Timezone, &it.Confidence, &it.ConflictWarning,
+			&it.Status, &it.ApprovedEventID, &it.CreatedBy, &it.CreatedAt, &it.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) UpdateTriageStatus(ctx context.Context, id, status, approvedEventID string) (*TriageItem, error) {
+	var out TriageItem
+	err := s.pool.QueryRow(ctx, `
+		UPDATE calendar.ai_triage_items
+		SET status=$2, approved_event_id=CASE WHEN $3 <> '' THEN $3 ELSE approved_event_id END, updated_at=NOW()
+		WHERE id=$1
+		RETURNING id, source, source_ref, source_subject, source_snippet, title, description, location,
+		          start_at, end_at, all_day, timezone, confidence, conflict_warning, status, approved_event_id,
+		          created_by, created_at, updated_at
+	`, id, status, approvedEventID).Scan(
+		&out.ID, &out.Source, &out.SourceRef, &out.SourceSubject, &out.SourceSnippet, &out.Title, &out.Description, &out.Location,
+		&out.StartAt, &out.EndAt, &out.AllDay, &out.Timezone, &out.Confidence, &out.ConflictWarning,
+		&out.Status, &out.ApprovedEventID, &out.CreatedBy, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (s *PostgresStore) CreateICSFeed(ctx context.Context, feed *ICSFeed) (*ICSFeed, error) {
+	id := feed.ID
+	if id == "" {
+		id = newID("ics")
+	}
+	var out ICSFeed
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO calendar.ics_feeds (id, name, label, encrypted_url, privacy_mode, push_to_google, enabled, created_by)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+		RETURNING id, name, label, encrypted_url, privacy_mode, push_to_google, enabled, last_fetched_at, last_etag, last_error, created_by, created_at, updated_at
+	`, id, feed.Name, feed.Label, feed.EncryptedURL, feed.PrivacyMode, feed.PushToGoogle, feed.Enabled, feed.CreatedBy).Scan(
+		&out.ID, &out.Name, &out.Label, &out.EncryptedURL, &out.PrivacyMode, &out.PushToGoogle,
+		&out.Enabled, &out.LastFetchedAt, &out.LastETag, &out.LastError, &out.CreatedBy, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (s *PostgresStore) UpdateICSFeed(ctx context.Context, feed *ICSFeed) (*ICSFeed, error) {
+	var out ICSFeed
+	err := s.pool.QueryRow(ctx, `
+		UPDATE calendar.ics_feeds SET
+			name=$2, label=$3, encrypted_url=$4, privacy_mode=$5, push_to_google=$6, enabled=$7,
+			last_fetched_at=$8, last_etag=$9, last_error=$10, updated_at=NOW()
+		WHERE id=$1
+		RETURNING id, name, label, encrypted_url, privacy_mode, push_to_google, enabled, last_fetched_at, last_etag, last_error, created_by, created_at, updated_at
+	`, feed.ID, feed.Name, feed.Label, feed.EncryptedURL, feed.PrivacyMode, feed.PushToGoogle, feed.Enabled,
+		feed.LastFetchedAt, feed.LastETag, feed.LastError).Scan(
+		&out.ID, &out.Name, &out.Label, &out.EncryptedURL, &out.PrivacyMode, &out.PushToGoogle,
+		&out.Enabled, &out.LastFetchedAt, &out.LastETag, &out.LastError, &out.CreatedBy, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (s *PostgresStore) GetICSFeed(ctx context.Context, id string) (*ICSFeed, error) {
+	var out ICSFeed
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, name, label, encrypted_url, privacy_mode, push_to_google, enabled, last_fetched_at, last_etag, last_error, created_by, created_at, updated_at
+		FROM calendar.ics_feeds WHERE id=$1
+	`, id).Scan(
+		&out.ID, &out.Name, &out.Label, &out.EncryptedURL, &out.PrivacyMode, &out.PushToGoogle,
+		&out.Enabled, &out.LastFetchedAt, &out.LastETag, &out.LastError, &out.CreatedBy, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (s *PostgresStore) ListICSFeeds(ctx context.Context) ([]ICSFeed, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, name, label, encrypted_url, privacy_mode, push_to_google, enabled, last_fetched_at, last_etag, last_error, created_by, created_at, updated_at
+		FROM calendar.ics_feeds ORDER BY created_at ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ICSFeed
+	for rows.Next() {
+		var f ICSFeed
+		if err := rows.Scan(
+			&f.ID, &f.Name, &f.Label, &f.EncryptedURL, &f.PrivacyMode, &f.PushToGoogle,
+			&f.Enabled, &f.LastFetchedAt, &f.LastETag, &f.LastError, &f.CreatedBy, &f.CreatedAt, &f.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) DeleteICSFeed(ctx context.Context, id string) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM calendar.ics_feeds WHERE id=$1`, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *PostgresStore) CreateBookingLink(ctx context.Context, link *BookingLink) (*BookingLink, error) {
+	id := link.ID
+	if id == "" {
+		id = newID("blk")
+	}
+	availBytes, _ := json.Marshal(link.Availability)
+	var out BookingLink
+	var rawAvail []byte
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO calendar.booking_links (
+			id, slug, title, description, owner_user_id, duration_minutes, buffer_minutes,
+			horizon_days, timezone, availability_json, requires_approval, active
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+		RETURNING id, slug, title, description, owner_user_id, duration_minutes, buffer_minutes,
+		          horizon_days, timezone, availability_json, requires_approval, active, created_at, updated_at
+	`, id, strings.ToLower(strings.TrimSpace(link.Slug)), link.Title, link.Description, link.OwnerUserID,
+		link.DurationMinutes, link.BufferMinutes, link.HorizonDays, link.Timezone, availBytes, link.RequiresApproval, link.Active,
+	).Scan(
+		&out.ID, &out.Slug, &out.Title, &out.Description, &out.OwnerUserID, &out.DurationMinutes, &out.BufferMinutes,
+		&out.HorizonDays, &out.Timezone, &rawAvail, &out.RequiresApproval, &out.Active, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if err != nil {
+		if strings.Contains(err.Error(), "duplicate key") {
+			return nil, ErrConflict
+		}
+		return nil, err
+	}
+	_ = json.Unmarshal(rawAvail, &out.Availability)
+	return &out, nil
+}
+
+func (s *PostgresStore) UpdateBookingLink(ctx context.Context, link *BookingLink) (*BookingLink, error) {
+	availBytes, _ := json.Marshal(link.Availability)
+	var out BookingLink
+	var rawAvail []byte
+	err := s.pool.QueryRow(ctx, `
+		UPDATE calendar.booking_links SET
+			slug=$2, title=$3, description=$4, duration_minutes=$5, buffer_minutes=$6,
+			horizon_days=$7, timezone=$8, availability_json=$9, requires_approval=$10, active=$11, updated_at=NOW()
+		WHERE id=$1
+		RETURNING id, slug, title, description, owner_user_id, duration_minutes, buffer_minutes,
+		          horizon_days, timezone, availability_json, requires_approval, active, created_at, updated_at
+	`, link.ID, strings.ToLower(strings.TrimSpace(link.Slug)), link.Title, link.Description,
+		link.DurationMinutes, link.BufferMinutes, link.HorizonDays, link.Timezone, availBytes, link.RequiresApproval, link.Active,
+	).Scan(
+		&out.ID, &out.Slug, &out.Title, &out.Description, &out.OwnerUserID, &out.DurationMinutes, &out.BufferMinutes,
+		&out.HorizonDays, &out.Timezone, &rawAvail, &out.RequiresApproval, &out.Active, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		if strings.Contains(err.Error(), "duplicate key") {
+			return nil, ErrConflict
+		}
+		return nil, err
+	}
+	_ = json.Unmarshal(rawAvail, &out.Availability)
+	return &out, nil
+}
+
+func (s *PostgresStore) GetBookingLink(ctx context.Context, id string) (*BookingLink, error) {
+	var out BookingLink
+	var rawAvail []byte
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, slug, title, description, owner_user_id, duration_minutes, buffer_minutes,
+		       horizon_days, timezone, availability_json, requires_approval, active, created_at, updated_at
+		FROM calendar.booking_links WHERE id=$1
+	`, id).Scan(
+		&out.ID, &out.Slug, &out.Title, &out.Description, &out.OwnerUserID, &out.DurationMinutes, &out.BufferMinutes,
+		&out.HorizonDays, &out.Timezone, &rawAvail, &out.RequiresApproval, &out.Active, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal(rawAvail, &out.Availability)
+	return &out, nil
+}
+
+func (s *PostgresStore) GetBookingLinkBySlug(ctx context.Context, slug string) (*BookingLink, error) {
+	var out BookingLink
+	var rawAvail []byte
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, slug, title, description, owner_user_id, duration_minutes, buffer_minutes,
+		       horizon_days, timezone, availability_json, requires_approval, active, created_at, updated_at
+		FROM calendar.booking_links WHERE slug=$1
+	`, strings.ToLower(strings.TrimSpace(slug))).Scan(
+		&out.ID, &out.Slug, &out.Title, &out.Description, &out.OwnerUserID, &out.DurationMinutes, &out.BufferMinutes,
+		&out.HorizonDays, &out.Timezone, &rawAvail, &out.RequiresApproval, &out.Active, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal(rawAvail, &out.Availability)
+	return &out, nil
+}
+
+func (s *PostgresStore) ListBookingLinks(ctx context.Context, activeOnly bool) ([]BookingLink, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, slug, title, description, owner_user_id, duration_minutes, buffer_minutes,
+		       horizon_days, timezone, availability_json, requires_approval, active, created_at, updated_at
+		FROM calendar.booking_links
+		WHERE ($1::bool = FALSE OR active = TRUE)
+		ORDER BY slug ASC
+	`, activeOnly)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []BookingLink
+	for rows.Next() {
+		var l BookingLink
+		var rawAvail []byte
+		if err := rows.Scan(
+			&l.ID, &l.Slug, &l.Title, &l.Description, &l.OwnerUserID, &l.DurationMinutes, &l.BufferMinutes,
+			&l.HorizonDays, &l.Timezone, &rawAvail, &l.RequiresApproval, &l.Active, &l.CreatedAt, &l.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal(rawAvail, &l.Availability)
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) DeleteBookingLink(ctx context.Context, id string) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM calendar.booking_links WHERE id=$1`, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *PostgresStore) CreateBooking(ctx context.Context, b *Booking) (*Booking, error) {
+	id := b.ID
+	if id == "" {
+		id = newID("bkg")
+	}
+	var out Booking
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO calendar.bookings (id, booking_link_id, event_id, guest_name, guest_email, guest_notes, start_at, end_at, status)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+		RETURNING id, booking_link_id, event_id, guest_name, guest_email, guest_notes, start_at, end_at, status, created_at
+	`, id, b.BookingLinkID, b.EventID, b.GuestName, b.GuestEmail, b.GuestNotes, b.StartAt.UTC(), b.EndAt.UTC(), b.Status).Scan(
+		&out.ID, &out.BookingLinkID, &out.EventID, &out.GuestName, &out.GuestEmail, &out.GuestNotes, &out.StartAt, &out.EndAt, &out.Status, &out.CreatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (s *PostgresStore) GetBooking(ctx context.Context, id string) (*Booking, error) {
+	var out Booking
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, booking_link_id, event_id, guest_name, guest_email, guest_notes, start_at, end_at, status, created_at
+		FROM calendar.bookings WHERE id=$1
+	`, id).Scan(
+		&out.ID, &out.BookingLinkID, &out.EventID, &out.GuestName, &out.GuestEmail, &out.GuestNotes, &out.StartAt, &out.EndAt, &out.Status, &out.CreatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (s *PostgresStore) ListBookings(ctx context.Context, bookingLinkID string) ([]Booking, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, booking_link_id, event_id, guest_name, guest_email, guest_notes, start_at, end_at, status, created_at
+		FROM calendar.bookings
+		WHERE ($1 = '' OR booking_link_id = $1)
+		ORDER BY start_at ASC
+	`, bookingLinkID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Booking
+	for rows.Next() {
+		var b Booking
+		if err := rows.Scan(
+			&b.ID, &b.BookingLinkID, &b.EventID, &b.GuestName, &b.GuestEmail, &b.GuestNotes, &b.StartAt, &b.EndAt, &b.Status, &b.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) CreateContributorAvailability(ctx context.Context, a *ContributorAvailability) (*ContributorAvailability, error) {
+	id := a.ID
+	if id == "" {
+		id = newID("cav")
+	}
+	var out ContributorAvailability
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO calendar.contributor_availability (id, contributor_user_id, title, kind, start_at, end_at, rrule, source, notes)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+		RETURNING id, contributor_user_id, title, kind, start_at, end_at, rrule, source, notes, created_at, updated_at
+	`, id, a.ContributorUserID, a.Title, a.Kind, a.StartAt.UTC(), a.EndAt.UTC(), a.RRule, a.Source, a.Notes).Scan(
+		&out.ID, &out.ContributorUserID, &out.Title, &out.Kind, &out.StartAt, &out.EndAt, &out.RRule, &out.Source, &out.Notes, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (s *PostgresStore) UpdateContributorAvailability(ctx context.Context, a *ContributorAvailability) (*ContributorAvailability, error) {
+	var out ContributorAvailability
+	err := s.pool.QueryRow(ctx, `
+		UPDATE calendar.contributor_availability SET
+			title=$2, kind=$3, start_at=$4, end_at=$5, rrule=$6, notes=$7, updated_at=NOW()
+		WHERE id=$1
+		RETURNING id, contributor_user_id, title, kind, start_at, end_at, rrule, source, notes, created_at, updated_at
+	`, a.ID, a.Title, a.Kind, a.StartAt.UTC(), a.EndAt.UTC(), a.RRule, a.Notes).Scan(
+		&out.ID, &out.ContributorUserID, &out.Title, &out.Kind, &out.StartAt, &out.EndAt, &out.RRule, &out.Source, &out.Notes, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (s *PostgresStore) GetContributorAvailability(ctx context.Context, id string) (*ContributorAvailability, error) {
+	var out ContributorAvailability
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, contributor_user_id, title, kind, start_at, end_at, rrule, source, notes, created_at, updated_at
+		FROM calendar.contributor_availability WHERE id=$1
+	`, id).Scan(
+		&out.ID, &out.ContributorUserID, &out.Title, &out.Kind, &out.StartAt, &out.EndAt, &out.RRule, &out.Source, &out.Notes, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (s *PostgresStore) ListContributorAvailability(ctx context.Context, contributorUserID string, start, end time.Time) ([]ContributorAvailability, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT a.id, a.contributor_user_id, COALESCE(p.display_name, ''), a.title, a.kind,
+		       a.start_at, a.end_at, a.rrule, a.source, a.notes, a.created_at, a.updated_at
+		FROM calendar.contributor_availability a
+		LEFT JOIN calendar.profiles p ON p.user_id = a.contributor_user_id
+		WHERE ($1 = '' OR a.contributor_user_id = $1)
+		  AND (a.rrule <> '' OR (($2::timestamptz IS NULL OR a.end_at >= $2) AND ($3::timestamptz IS NULL OR a.start_at < $3)))
+		ORDER BY a.start_at ASC
+	`, contributorUserID, nullTime(start), nullTime(end))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ContributorAvailability
+	for rows.Next() {
+		var a ContributorAvailability
+		if err := rows.Scan(
+			&a.ID, &a.ContributorUserID, &a.ContributorName, &a.Title, &a.Kind,
+			&a.StartAt, &a.EndAt, &a.RRule, &a.Source, &a.Notes, &a.CreatedAt, &a.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) DeleteContributorAvailability(ctx context.Context, id string) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM calendar.contributor_availability WHERE id=$1`, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *PostgresStore) CreateShiftRequest(ctx context.Context, sr *ShiftRequest) (*ShiftRequest, error) {
+	id := sr.ID
+	if id == "" {
+		id = newID("shf")
+	}
+	status := sr.Status
+	if status == "" {
+		status = ShiftStatusPending
+	}
+	var out ShiftRequest
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO calendar.shift_requests (id, contributor_user_id, requested_by, title, notes, location, start_at, end_at, status, event_id)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+		RETURNING id, contributor_user_id, requested_by, title, notes, location, start_at, end_at, status, event_id, responded_at, created_at, updated_at
+	`, id, sr.ContributorUserID, sr.RequestedBy, sr.Title, sr.Notes, sr.Location, sr.StartAt.UTC(), sr.EndAt.UTC(), status, sr.EventID).Scan(
+		&out.ID, &out.ContributorUserID, &out.RequestedBy, &out.Title, &out.Notes, &out.Location,
+		&out.StartAt, &out.EndAt, &out.Status, &out.EventID, &out.RespondedAt, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (s *PostgresStore) UpdateShiftRequest(ctx context.Context, sr *ShiftRequest) (*ShiftRequest, error) {
+	var out ShiftRequest
+	err := s.pool.QueryRow(ctx, `
+		UPDATE calendar.shift_requests SET
+			title=$2, notes=$3, location=$4, start_at=$5, end_at=$6, status=$7, event_id=$8, responded_at=$9, updated_at=NOW()
+		WHERE id=$1
+		RETURNING id, contributor_user_id, requested_by, title, notes, location, start_at, end_at, status, event_id, responded_at, created_at, updated_at
+	`, sr.ID, sr.Title, sr.Notes, sr.Location, sr.StartAt.UTC(), sr.EndAt.UTC(), sr.Status, sr.EventID, sr.RespondedAt).Scan(
+		&out.ID, &out.ContributorUserID, &out.RequestedBy, &out.Title, &out.Notes, &out.Location,
+		&out.StartAt, &out.EndAt, &out.Status, &out.EventID, &out.RespondedAt, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (s *PostgresStore) GetShiftRequest(ctx context.Context, id string) (*ShiftRequest, error) {
+	var out ShiftRequest
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, contributor_user_id, requested_by, title, notes, location, start_at, end_at, status, event_id, responded_at, created_at, updated_at
+		FROM calendar.shift_requests WHERE id=$1
+	`, id).Scan(
+		&out.ID, &out.ContributorUserID, &out.RequestedBy, &out.Title, &out.Notes, &out.Location,
+		&out.StartAt, &out.EndAt, &out.Status, &out.EventID, &out.RespondedAt, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (s *PostgresStore) ListShiftRequests(ctx context.Context, contributorUserID string) ([]ShiftRequest, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT s.id, s.contributor_user_id, COALESCE(p.display_name, ''), s.requested_by, s.title, s.notes, s.location,
+		       s.start_at, s.end_at, s.status, s.event_id, s.responded_at, s.created_at, s.updated_at
+		FROM calendar.shift_requests s
+		LEFT JOIN calendar.profiles p ON p.user_id = s.contributor_user_id
+		WHERE ($1 = '' OR s.contributor_user_id = $1)
+		ORDER BY s.start_at ASC
+	`, contributorUserID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ShiftRequest
+	for rows.Next() {
+		var sr ShiftRequest
+		if err := rows.Scan(
+			&sr.ID, &sr.ContributorUserID, &sr.ContributorName, &sr.RequestedBy, &sr.Title, &sr.Notes, &sr.Location,
+			&sr.StartAt, &sr.EndAt, &sr.Status, &sr.EventID, &sr.RespondedAt, &sr.CreatedAt, &sr.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, sr)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) DeleteShiftRequest(ctx context.Context, id string) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM calendar.shift_requests WHERE id=$1`, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func nullTime(t time.Time) *time.Time {
+	if t.IsZero() {
+		return nil
+	}
+	u := t.UTC()
+	return &u
+}

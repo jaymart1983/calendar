@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#2563eb" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" href="/favicon.ico" sizes="any" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <title>Calendar</title>
+    <script>
+      (() => {
+        try {
+          const scheme = localStorage.getItem('mwap.theme.scheme') || 'system';
+          const resolved =
+            scheme === 'system'
+              ? window.matchMedia('(prefers-color-scheme: dark)').matches
+                ? 'dark'
+                : 'light'
+              : scheme;
+          document.documentElement.dataset.theme = resolved;
+          const accent = localStorage.getItem('mwap.theme.accent');
+          if (accent) document.documentElement.dataset.accent = accent;
+        } catch {}
+      })();
+    </script>
+    
+		<link rel="modulepreload" href="/_app/immutable/entry/start.xLF7ThH5.js">
+		<link rel="modulepreload" href="/_app/immutable/chunks/BDjq0TGy.js">
+		<link rel="modulepreload" href="/_app/immutable/chunks/DpFWLlqz.js">
+		<link rel="modulepreload" href="/_app/immutable/chunks/c-yhRcrf.js">
+		<link rel="modulepreload" href="/_app/immutable/entry/app.CBPEn2K7.js">
+		<link rel="modulepreload" href="/_app/immutable/chunks/B_i-5tsC.js">
+		<link rel="modulepreload" href="/_app/immutable/chunks/DcK7KqQd.js">
+		<link rel="modulepreload" href="/_app/immutable/chunks/CHQnwyyN.js">
+		<link rel="modulepreload" href="/_app/immutable/chunks/C6lmG3jF.js">
+  </head>
+  <body>
+    <div style="display: contents">
+			<script>
+				{
+					__sveltekit_1ilakvt = {
+						base: ""
+					};
+
+					const element = document.currentScript.parentElement;
+
+					Promise.all([
+						import("/_app/immutable/entry/start.xLF7ThH5.js"),
+						import("/_app/immutable/entry/app.CBPEn2K7.js")
+					]).then(([kit, app]) => {
+						kit.start(app, element);
+					});
+				}
+			</script>
+		</div>
+  </body>
+</html>
