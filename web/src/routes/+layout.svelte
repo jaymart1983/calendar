@@ -20,8 +20,8 @@
     return [
       { href: '/', label: 'Calendar' },
       {
-        href: '/triage',
-        label: 'AI Triage',
+        href: '/auto-detection',
+        label: 'Auto Detection',
         badge: calendarStore.calMe?.pending_triage || undefined
       },
       { href: '/import', label: 'Import' },
