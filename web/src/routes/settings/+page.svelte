@@ -223,7 +223,7 @@
     googleMsg = '';
     try {
       await apiFetch('/api/integrations/google/sync', { method: 'POST' });
-      googleMsg = 'Sync completed across Google Calendar, Gmail AI triage, and ICS feeds.';
+      googleMsg = 'Sync completed across Google Calendar, Gmail Auto Detection, and ICS feeds.';
       await loadIntegrations();
       await calendarStore.refresh();
     } catch (err) {
@@ -336,7 +336,7 @@
       <div>
         <h2 style="margin:0 0 0.35rem;font-size:1.15rem;">Google Calendar &amp; Gmail AI Schedule Monitor</h2>
         <p style="margin:0;color:var(--text-muted);font-size:0.9rem;">
-          Bidirectional sync with your shared Google Calendar plus Gemini-powered Gmail schedule triage. Refresh tokens are AES-256-GCM encrypted in PostgreSQL.
+          Bidirectional sync with your shared Google Calendar plus automatic Gmail event detection. Refresh tokens are AES-256-GCM encrypted in PostgreSQL.
         </p>
       </div>
 
@@ -384,7 +384,7 @@
 
               <label style="display:inline-flex;align-items:center;gap:0.5rem;font-size:0.9rem;">
                 <input type="checkbox" bind:checked={gmailEnabled} />
-                <span>Enable Gmail AI Schedule Monitor (populates AI Triage Inbox)</span>
+                <span>Enable Gmail Auto Detection (populates Auto Detection inbox)</span>
               </label>
 
               <div>
@@ -596,7 +596,7 @@
   <section id="notifications" class="mwap-card" style="padding:1.25rem;">
     <h2 style="margin:0 0 0.5rem;font-size:1.1rem;">Notifications</h2>
     <p style="margin:0;color:var(--text-muted);">
-      Booking confirmations and AI triage notifications are delivered via the Calendar notification center and email when configured.
+      Booking confirmations and auto-detected event notifications are delivered via the Calendar notification center and email when configured.
     </p>
   </section>
 </section>
