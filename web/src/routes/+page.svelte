@@ -1,13 +1,17 @@
 <script lang="ts">
   import { apiFetch, Dialog } from '@mwap/ui';
   import {
+    ACCESS_LABELS,
     calendarStore,
     formatDateHeading,
     formatTimeShort,
+    SHARE_VISIBILITY_LABELS,
     SOURCE_LABELS,
     toLocalDateInput,
     type CalendarEvent,
-    type EventSource
+    type CalendarInfo,
+    type EventSource,
+    type ShareVisibility
   } from '$lib/calendar.svelte';
 
   type ViewMode = 'month' | 'week' | 'day' | 'agenda';
@@ -15,32 +19,11 @@
   let view = $state<ViewMode>('month');
   let anchor = $state(new Date());
   let sourceFilter = $state<string>('');
-  let showContributorOverlay = $state(false);
+  let calendars = $state<CalendarInfo[]>([]);
+  let enabledCalIds = $state<Record<string, boolean>>({});
   let events = $state<CalendarEvent[]>([]);
-  let contribBlocks = $state<
-    Array<{
-      id: string;
-      contributor_user_id: string;
-      contributor_name?: string;
-      title: string;
-      kind: string;
-      start_at: string;
-      end_at: string;
-    }>
-  >([]);
-  let contributors = $state<Array<{ user_id: string; display_name: string; email: string }>>([]);
   let loading = $state(true);
   let errorMsg = $state('');
-
-  // Shift request modal state
-  let shiftModalOpen = $state(false);
-  let shiftContribId = $state('');
-  let shiftTitle = $state('Babysitting Shift');
-  let shiftLocation = $state('');
-  let shiftNotes = $state('');
-  let shiftStart = $state('');
-  let shiftEnd = $state('');
-  let shiftSaving = $state(false);
 
   // Create / edit modal state
   let modalOpen = $state(false);
@@ -52,9 +35,29 @@
   let formEnd = $state('');
   let formAllDay = $state(false);
   let formRRule = $state('');
+  let formShareVis = $state<ShareVisibility>('inherit');
   let saving = $state(false);
 
+  // Read-only event preview modal state (for collaborator viewing Main Shared Calendar or household viewing collaborator calendar)
+  let previewEvent = $state<CalendarEvent | null>(null);
+
   const tz = $derived(calendarStore.timezone);
+
+  const calendarById = $derived.by(() => {
+    const m = new Map<string, CalendarInfo>();
+    for (const c of calendars) m.set(c.id, c);
+    return m;
+  });
+
+  function colorForEvent(ev: CalendarEvent): string {
+    const cal = calendarById.get(ev.calendar_id || 'main');
+    return cal?.color || '#2563eb';
+  }
+
+  function calendarNameForEvent(ev: CalendarEvent): string {
+    const cal = calendarById.get(ev.calendar_id || 'main');
+    return cal?.name || 'Main Shared Calendar';
+  }
 
   function rangeForView(mode: ViewMode, d: Date): { start: Date; end: Date } {
     const y = d.getFullYear();
@@ -81,8 +84,8 @@
     return { start, end };
   }
 
-  async function loadEvents() {
-    if (!calendarStore.isHousehold) {
+  async function loadCalendarsAndEvents() {
+    if (!calendarStore.authenticated) {
       loading = false;
       return;
     }
@@ -95,26 +98,22 @@
         end: end.toISOString()
       });
       if (sourceFilter) params.set('source', sourceFilter);
-      const res = await apiFetch<{ events: CalendarEvent[] }>(`/api/calendar/events?${params.toString()}`);
-      events = res.events || [];
-      if (showContributorOverlay) {
-        try {
-          const [ov, cl] = await Promise.all([
-            apiFetch<{ availability: typeof contribBlocks }>(
-              `/api/calendar/contributors/availability?start=${encodeURIComponent(start.toISOString())}&end=${encodeURIComponent(end.toISOString())}`
-            ),
-            apiFetch<{ contributors: typeof contributors }>('/api/calendar/contributors')
-          ]);
-          contribBlocks = ov.availability || [];
-          contributors = cl.contributors || [];
-        } catch {
-          contribBlocks = [];
+
+      const [calRes, evRes] = await Promise.all([
+        apiFetch<{ calendars: CalendarInfo[] }>('/api/calendar/calendars'),
+        apiFetch<{ events: CalendarEvent[] }>(`/api/calendar/events?${params.toString()}`)
+      ]);
+      calendars = calRes.calendars || [];
+      const nextEnabled = { ...enabledCalIds };
+      for (const c of calendars) {
+        if (nextEnabled[c.id] === undefined) {
+          nextEnabled[c.id] = true;
         }
-      } else {
-        contribBlocks = [];
       }
+      enabledCalIds = nextEnabled;
+      events = evRes.events || [];
     } catch (err) {
-      errorMsg = err instanceof Error ? err.message : 'Failed to load events';
+      errorMsg = err instanceof Error ? err.message : 'Failed to load calendar';
     } finally {
       loading = false;
     }
@@ -124,56 +123,20 @@
     void view;
     void anchor;
     void sourceFilter;
-    void showContributorOverlay;
-    void calendarStore.isHousehold;
-    void loadEvents();
+    void calendarStore.authenticated;
+    void loadCalendarsAndEvents();
   });
 
-  async function openShiftModal() {
-    if (contributors.length === 0) {
-      try {
-        const cl = await apiFetch<{ contributors: typeof contributors }>('/api/calendar/contributors');
-        contributors = cl.contributors || [];
-      } catch {
-        contributors = [];
-      }
-    }
-    const start = new Date(anchor);
-    start.setHours(18, 0, 0, 0);
-    const end = new Date(start.getTime() + 3 * 3600 * 1000);
-    shiftContribId = contributors[0]?.user_id || '';
-    shiftTitle = 'Babysitting Shift';
-    shiftLocation = '';
-    shiftNotes = '';
-    shiftStart = toLocalDateInput(start);
-    shiftEnd = toLocalDateInput(end);
-    shiftModalOpen = true;
+  function toggleCalendar(id: string) {
+    enabledCalIds = { ...enabledCalIds, [id]: !enabledCalIds[id] };
   }
 
-  async function sendShiftRequest(e: SubmitEvent) {
-    e.preventDefault();
-    if (!shiftContribId || shiftSaving) return;
-    shiftSaving = true;
-    errorMsg = '';
-    try {
-      await apiFetch('/api/calendar/shift-requests', {
-        method: 'POST',
-        body: JSON.stringify({
-          contributor_user_id: shiftContribId,
-          title: shiftTitle.trim() || 'Babysitting Shift',
-          location: shiftLocation.trim(),
-          notes: shiftNotes.trim(),
-          start_at: new Date(shiftStart).toISOString(),
-          end_at: new Date(shiftEnd).toISOString()
-        })
-      });
-      shiftModalOpen = false;
-    } catch (err) {
-      errorMsg = err instanceof Error ? err.message : 'Failed to send shift request';
-    } finally {
-      shiftSaving = false;
-    }
-  }
+  const visibleEvents = $derived.by(() =>
+    events.filter((ev) => {
+      const cid = ev.calendar_id || 'main';
+      return enabledCalIds[cid] !== false;
+    })
+  );
 
   function shiftPeriod(delta: number) {
     const d = new Date(anchor);
@@ -200,10 +163,15 @@
     formEnd = toLocalDateInput(end);
     formAllDay = false;
     formRRule = '';
+    formShareVis = 'inherit';
     modalOpen = true;
   }
 
-  function openEditModal(ev: CalendarEvent) {
+  function openEvent(ev: CalendarEvent) {
+    if (ev.read_only) {
+      previewEvent = ev;
+      return;
+    }
     editingId = ev.id;
     formTitle = ev.title;
     formLocation = ev.location || '';
@@ -212,6 +180,7 @@
     formEnd = toLocalDateInput(new Date(ev.end_at));
     formAllDay = ev.all_day;
     formRRule = ev.rrule || '';
+    formShareVis = (ev.share_visibility as ShareVisibility) || 'inherit';
     modalOpen = true;
   }
 
@@ -221,7 +190,8 @@
     saving = true;
     errorMsg = '';
     try {
-      const payload = {
+      const payload: Record<string, unknown> = {
+        calendar_id: calendarStore.ownCalendarId,
         title: formTitle.trim(),
         location: formLocation.trim(),
         description: formDescription.trim(),
@@ -231,6 +201,9 @@
         timezone: tz,
         rrule: formRRule.trim()
       };
+      if (calendarStore.isHousehold) {
+        payload.share_visibility = formShareVis;
+      }
       if (editingId) {
         await apiFetch(`/api/calendar/events/${encodeURIComponent(editingId)}`, {
           method: 'PATCH',
@@ -243,7 +216,7 @@
         });
       }
       modalOpen = false;
-      await loadEvents();
+      await loadCalendarsAndEvents();
     } catch (err) {
       errorMsg = err instanceof Error ? err.message : 'Failed to save event';
     } finally {
@@ -257,7 +230,7 @@
     try {
       await apiFetch(`/api/calendar/events/${encodeURIComponent(editingId)}`, { method: 'DELETE' });
       modalOpen = false;
-      await loadEvents();
+      await loadCalendarsAndEvents();
     } catch (err) {
       errorMsg = err instanceof Error ? err.message : 'Failed to delete event';
     } finally {
@@ -271,7 +244,7 @@
 
   const eventsByDay = $derived.by(() => {
     const map = new Map<string, CalendarEvent[]>();
-    for (const ev of events) {
+    for (const ev of visibleEvents) {
       const k = dateKey(new Date(ev.start_at));
       const list = map.get(k) || [];
       list.push(ev);
@@ -307,234 +280,252 @@
 </script>
 
 <section class="cal-page">
-  {#if calendarStore.isContributor}
-    <div class="mwap-card" style="padding:1.5rem;">
-      <h1 style="margin:0 0 0.5rem;">Contributor Schedule Portal</h1>
-      <p style="color:var(--text-muted);margin:0 0 1rem;">
-        Your account is scoped to your own availability and assigned babysitting shift requests.
-      </p>
-      <a href="/contributor" class="mwap-btn mwap-btn-primary">Open My Schedule &amp; Shifts</a>
+  <header class="cal-header">
+    <div class="cal-toolbar">
+      <button type="button" class="mwap-btn" onclick={goToday}>Today</button>
+      <button type="button" class="mwap-btn" aria-label="Previous period" onclick={() => shiftPeriod(-1)}>←</button>
+      <button type="button" class="mwap-btn" aria-label="Next period" onclick={() => shiftPeriod(1)}>→</button>
+      <h1 style="margin:0;font-size:1.25rem;">{headingLabel}</h1>
     </div>
-  {:else}
-    <header class="cal-header">
-      <div class="cal-toolbar">
-        <button type="button" class="mwap-btn" onclick={goToday}>Today</button>
-        <button type="button" class="mwap-btn" aria-label="Previous period" onclick={() => shiftPeriod(-1)}>←</button>
-        <button type="button" class="mwap-btn" aria-label="Next period" onclick={() => shiftPeriod(1)}>→</button>
-        <h1 style="margin:0;font-size:1.25rem;">{headingLabel}</h1>
+
+    <div class="cal-toolbar">
+      <div class="cal-seg" role="tablist" aria-label="Calendar view">
+        {#each ['month', 'week', 'day', 'agenda'] as m (m)}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={view === m}
+            class:active={view === m}
+            onclick={() => (view = m as ViewMode)}
+          >
+            {m[0].toUpperCase() + m.slice(1)}
+          </button>
+        {/each}
       </div>
 
-      <div class="cal-toolbar">
-        <div class="cal-seg" role="tablist" aria-label="Calendar view">
-          {#each ['month', 'week', 'day', 'agenda'] as m (m)}
-            <button
-              type="button"
-              role="tab"
-              aria-selected={view === m}
-              class:active={view === m}
-              onclick={() => (view = m as ViewMode)}
-            >
-              {m[0].toUpperCase() + m.slice(1)}
-            </button>
-          {/each}
-        </div>
-
+      {#if calendarStore.isHousehold}
         <select class="mwap-input" style="width:auto;min-height:38px;" bind:value={sourceFilter} aria-label="Filter by source">
           <option value="">All Sources</option>
           {#each Object.entries(SOURCE_LABELS) as [k, label] (k)}
             <option value={k}>{label}</option>
           {/each}
         </select>
+      {/if}
 
-        <label style="display:inline-flex;align-items:center;gap:0.35rem;font-size:0.85rem;">
-          <input type="checkbox" bind:checked={showContributorOverlay} />
-          <span>Sitter Overlay</span>
+      <button type="button" class="mwap-btn mwap-btn-primary" onclick={() => openNewModal()}>
+        {calendarStore.isCollaborator ? '+ Add to My Calendar' : '+ New Event'}
+      </button>
+    </div>
+  </header>
+
+  {#if calendars.length > 0}
+    <div class="cal-chips" role="group" aria-label="Shared calendars">
+      {#each calendars as cal (cal.id)}
+        <label class="cal-chip" class:unchecked={enabledCalIds[cal.id] === false}>
+          <input
+            type="checkbox"
+            checked={enabledCalIds[cal.id] !== false}
+            onchange={() => toggleCalendar(cal.id)}
+          />
+          <span class="chip-swatch" style="background:{cal.color};"></span>
+          <span>{cal.name}</span>
+          {#if !cal.writable && cal.kind === 'main' && cal.access_level}
+            <span class="chip-tag">{ACCESS_LABELS[cal.access_level] || cal.access_level}</span>
+          {:else if !cal.writable}
+            <span class="chip-tag">Read-only</span>
+          {/if}
         </label>
+      {/each}
+    </div>
+  {/if}
 
-        <button type="button" class="mwap-btn" onclick={openShiftModal}>Request Shift</button>
-        <button type="button" class="mwap-btn mwap-btn-primary" onclick={() => openNewModal()}>+ New Event</button>
-      </div>
-    </header>
+  {#if errorMsg}
+    <div class="mwap-card" role="alert" style="border-color:var(--danger);color:var(--danger);padding:0.75rem 1rem;">
+      {errorMsg}
+    </div>
+  {/if}
 
-    {#if showContributorOverlay}
-      <div class="mwap-card" style="padding:0.85rem 1rem;display:flex;flex-direction:column;gap:0.4rem;">
-        <strong style="font-size:0.9rem;">Contributor Availability Overlay ({contribBlocks.length})</strong>
-        {#if contribBlocks.length === 0}
-          <span style="font-size:0.84rem;color:var(--text-muted);">
-            No contributor availability blocks in this view range. Invite babysitters in Settings.
-          </span>
-        {:else}
-          <div style="display:flex;flex-wrap:wrap;gap:0.45rem;">
-            {#each contribBlocks as blk (blk.id)}
-              <span class="cal-badge">
-                <span class="cal-src-dot src-babysitter"></span>
-                {blk.contributor_name || 'Contributor'}: {blk.title} ({blk.kind}) ·
-                {formatTimeShort(blk.start_at, tz)}–{formatTimeShort(blk.end_at, tz)}
-              </span>
-            {/each}
+  {#if loading}
+    <div class="mwap-card" style="padding:2rem;text-align:center;color:var(--text-muted);">
+      Loading events…
+    </div>
+  {:else if view === 'month'}
+    <div class="month-grid mwap-card">
+      {#each ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as dow (dow)}
+        <div class="dow-cell">{dow}</div>
+      {/each}
+      {#each monthDays as day (dateKey(day))}
+        {@const key = dateKey(day)}
+        {@const dayEvents = eventsByDay.get(key) || []}
+        <div
+          class="day-cell"
+          class:other-month={day.getMonth() !== anchor.getMonth()}
+          class:today={key === todayKey}
+        >
+          <div class="day-top">
+            <span class="day-num">{day.getDate()}</span>
+            <button
+              type="button"
+              class="add-mini"
+              aria-label="Add event on {key}"
+              onclick={() => openNewModal(day)}
+            >
+              +
+            </button>
           </div>
-        {/if}
-      </div>
-    {/if}
-
-    {#if errorMsg}
-      <div class="mwap-card" role="alert" style="border-color:var(--danger);color:var(--danger);padding:0.75rem 1rem;">
-        {errorMsg}
-      </div>
-    {/if}
-
-    {#if loading}
-      <div class="mwap-card" style="padding:2rem;text-align:center;color:var(--text-muted);">
-        Loading events…
-      </div>
-    {:else if view === 'month'}
-      <div class="month-grid mwap-card">
-        {#each ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as dow (dow)}
-          <div class="dow-cell">{dow}</div>
-        {/each}
-        {#each monthDays as day (dateKey(day))}
-          {@const key = dateKey(day)}
-          {@const dayEvents = eventsByDay.get(key) || []}
-          <div
-            class="day-cell"
-            class:other-month={day.getMonth() !== anchor.getMonth()}
-            class:today={key === todayKey}
-          >
-            <div class="day-top">
-              <span class="day-num">{day.getDate()}</span>
+          <div class="day-events">
+            {#each dayEvents.slice(0, 3) as ev (ev.occurrence_id || ev.id)}
               <button
                 type="button"
-                class="add-mini"
-                aria-label="Add event on {key}"
-                onclick={() => openNewModal(day)}
+                class="ev-chip"
+                class:conflict={ev.has_conflict}
+                style="border-left:3px solid {colorForEvent(ev)};"
+                onclick={() => openEvent(ev)}
               >
-                +
+                <span class="ev-chip-title">
+                  {#if !ev.all_day}{formatTimeShort(ev.start_at, tz)} {/if}{ev.title}
+                </span>
               </button>
-            </div>
-            <div class="day-events">
-              {#each dayEvents.slice(0, 3) as ev (ev.occurrence_id || ev.id)}
-                <button type="button" class="ev-chip" class:conflict={ev.has_conflict} onclick={() => openEditModal(ev)}>
-                  <span class="cal-src-dot src-{ev.source}"></span>
-                  <span class="ev-chip-title">
-                    {#if !ev.all_day}{formatTimeShort(ev.start_at, tz)} {/if}{ev.title}
-                  </span>
-                </button>
-              {/each}
-              {#if dayEvents.length > 3}
-                <button
-                  type="button"
-                  class="more-link"
-                  onclick={() => {
-                    anchor = day;
-                    view = 'day';
-                  }}
-                >
-                  +{dayEvents.length - 3} more
-                </button>
-              {/if}
-            </div>
-          </div>
-        {/each}
-      </div>
-    {:else if view === 'week'}
-      <div class="week-grid">
-        {#each weekDays as day (dateKey(day))}
-          {@const key = dateKey(day)}
-          {@const dayEvents = eventsByDay.get(key) || []}
-          <div class="mwap-card week-col" class:today={key === todayKey}>
-            <div class="week-head">
-              <strong>{day.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })}</strong>
-              <button type="button" class="add-mini" onclick={() => openNewModal(day)}>+</button>
-            </div>
-            {#if dayEvents.length === 0}
-              <p class="empty-note">Open</p>
-            {:else}
-              {#each dayEvents as ev (ev.occurrence_id || ev.id)}
-                <button type="button" class="ev-card" class:conflict={ev.has_conflict} onclick={() => openEditModal(ev)}>
-                  <div class="ev-meta">
-                    <span class="cal-src-dot src-{ev.source}"></span>
-                    <span>{ev.all_day ? 'All day' : `${formatTimeShort(ev.start_at, tz)} – ${formatTimeShort(ev.end_at, tz)}`}</span>
-                  </div>
-                  <strong>{ev.title}</strong>
-                  {#if ev.location}
-                    <span class="ev-loc">{ev.location}</span>
-                  {/if}
-                  {#if ev.has_conflict}
-                    <span class="cal-badge conflict">Conflict</span>
-                  {/if}
-                </button>
-              {/each}
+            {/each}
+            {#if dayEvents.length > 3}
+              <button
+                type="button"
+                class="more-link"
+                onclick={() => {
+                  anchor = day;
+                  view = 'day';
+                }}
+              >
+                +{dayEvents.length - 3} more
+              </button>
             {/if}
           </div>
+        </div>
+      {/each}
+    </div>
+  {:else if view === 'week'}
+    <div class="week-grid">
+      {#each weekDays as day (dateKey(day))}
+        {@const key = dateKey(day)}
+        {@const dayEvents = eventsByDay.get(key) || []}
+        <div class="mwap-card week-col" class:today={key === todayKey}>
+          <div class="week-head">
+            <strong>{day.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })}</strong>
+            <button type="button" class="add-mini" onclick={() => openNewModal(day)}>+</button>
+          </div>
+          {#if dayEvents.length === 0}
+            <p class="empty-note">Open</p>
+          {:else}
+            {#each dayEvents as ev (ev.occurrence_id || ev.id)}
+              <button
+                type="button"
+                class="ev-card"
+                class:conflict={ev.has_conflict}
+                style="border-left:3px solid {colorForEvent(ev)};"
+                onclick={() => openEvent(ev)}
+              >
+                <div class="ev-meta">
+                  <span>{ev.all_day ? 'All day' : `${formatTimeShort(ev.start_at, tz)} – ${formatTimeShort(ev.end_at, tz)}`}</span>
+                </div>
+                <strong>{ev.title}</strong>
+                {#if ev.location}
+                  <span class="ev-loc">{ev.location}</span>
+                {/if}
+                {#if ev.has_conflict}
+                  <span class="cal-badge conflict">Conflict</span>
+                {/if}
+              </button>
+            {/each}
+          {/if}
+        </div>
+      {/each}
+    </div>
+  {:else if view === 'day'}
+    {@const dayEvents = eventsByDay.get(dateKey(anchor)) || []}
+    <div class="mwap-card agenda-list">
+      {#if dayEvents.length === 0}
+        <p style="color:var(--text-muted);margin:0;">No events scheduled for this day.</p>
+      {:else}
+        {#each dayEvents as ev (ev.occurrence_id || ev.id)}
+          <button
+            type="button"
+            class="agenda-row"
+            style="border-left:4px solid {colorForEvent(ev)};"
+            onclick={() => openEvent(ev)}
+          >
+            <div class="agenda-time">
+              {ev.all_day ? 'All day' : `${formatTimeShort(ev.start_at, tz)} – ${formatTimeShort(ev.end_at, tz)}`}
+            </div>
+            <div class="agenda-body">
+              <div class="agenda-title">
+                <strong>{ev.title}</strong>
+                <span class="cal-badge">{calendarNameForEvent(ev)}</span>
+                {#if calendarStore.isHousehold && ev.share_visibility && ev.share_visibility !== 'inherit'}
+                  <span class="cal-badge">{ev.share_visibility}</span>
+                {/if}
+                {#if ev.has_conflict}
+                  <span class="cal-badge conflict">Conflict</span>
+                {/if}
+              </div>
+              {#if ev.location}
+                <div class="ev-loc">{ev.location}</div>
+              {/if}
+            </div>
+          </button>
         {/each}
-      </div>
-    {:else if view === 'day'}
-      {@const dayEvents = eventsByDay.get(dateKey(anchor)) || []}
-      <div class="mwap-card agenda-list">
-        {#if dayEvents.length === 0}
-          <p style="color:var(--text-muted);margin:0;">No events scheduled for this day.</p>
-        {:else}
-          {#each dayEvents as ev (ev.occurrence_id || ev.id)}
-            <button type="button" class="agenda-row" onclick={() => openEditModal(ev)}>
-              <div class="agenda-time">
+      {/if}
+    </div>
+  {:else}
+    <div class="mwap-card agenda-list">
+      {#if visibleEvents.length === 0}
+        <p style="color:var(--text-muted);margin:0;">No upcoming events in the next 30 days.</p>
+      {:else}
+        {#each visibleEvents as ev (ev.occurrence_id || ev.id)}
+          <button
+            type="button"
+            class="agenda-row"
+            style="border-left:4px solid {colorForEvent(ev)};"
+            onclick={() => openEvent(ev)}
+          >
+            <div class="agenda-time">
+              <div>{formatDateHeading(new Date(ev.start_at), tz)}</div>
+              <div class="ev-loc">
                 {ev.all_day ? 'All day' : `${formatTimeShort(ev.start_at, tz)} – ${formatTimeShort(ev.end_at, tz)}`}
               </div>
-              <div class="agenda-body">
-                <div class="agenda-title">
-                  <span class="cal-src-dot src-{ev.source}"></span>
-                  <strong>{ev.title}</strong>
-                  <span class="cal-badge">{SOURCE_LABELS[ev.source as EventSource] || ev.source}</span>
-                  {#if ev.has_conflict}
-                    <span class="cal-badge conflict">Conflict</span>
-                  {/if}
-                </div>
-                {#if ev.location}
-                  <div class="ev-loc">{ev.location}</div>
+            </div>
+            <div class="agenda-body">
+              <div class="agenda-title">
+                <strong>{ev.title}</strong>
+                <span class="cal-badge">{calendarNameForEvent(ev)}</span>
+                <span class="cal-badge">{SOURCE_LABELS[ev.source as EventSource] || ev.source}</span>
+                {#if ev.has_conflict}
+                  <span class="cal-badge conflict">Conflict</span>
                 {/if}
               </div>
-            </button>
-          {/each}
-        {/if}
-      </div>
-    {:else}
-      <div class="mwap-card agenda-list">
-        {#if events.length === 0}
-          <p style="color:var(--text-muted);margin:0;">No upcoming events in the next 30 days.</p>
-        {:else}
-          {#each events as ev (ev.occurrence_id || ev.id)}
-            <button type="button" class="agenda-row" onclick={() => openEditModal(ev)}>
-              <div class="agenda-time">
-                <div>{formatDateHeading(new Date(ev.start_at), tz)}</div>
-                <div class="ev-loc">
-                  {ev.all_day ? 'All day' : `${formatTimeShort(ev.start_at, tz)} – ${formatTimeShort(ev.end_at, tz)}`}
-                </div>
-              </div>
-              <div class="agenda-body">
-                <div class="agenda-title">
-                  <span class="cal-src-dot src-{ev.source}"></span>
-                  <strong>{ev.title}</strong>
-                  <span class="cal-badge">{SOURCE_LABELS[ev.source as EventSource] || ev.source}</span>
-                  {#if ev.has_conflict}
-                    <span class="cal-badge conflict">Conflict</span>
-                  {/if}
-                </div>
-                {#if ev.location}
-                  <div class="ev-loc">{ev.location}</div>
-                {/if}
-              </div>
-            </button>
-          {/each}
-        {/if}
-      </div>
-    {/if}
+              {#if ev.location}
+                <div class="ev-loc">{ev.location}</div>
+              {/if}
+            </div>
+          </button>
+        {/each}
+      {/if}
+    </div>
   {/if}
 </section>
 
-<Dialog open={modalOpen} title={editingId ? 'Edit Event' : 'New Household Event'} onClose={() => (modalOpen = false)}>
+<Dialog
+  open={modalOpen}
+  title={editingId
+    ? 'Edit Event'
+    : calendarStore.isCollaborator
+      ? 'New Event (My Calendar)'
+      : 'New Event (Main Shared Calendar)'}
+  onClose={() => (modalOpen = false)}
+>
   <form class="event-form" onsubmit={saveEvent}>
     <label class="field">
       <span>Title</span>
-      <input class="mwap-input" required placeholder="Family dinner, soccer practice…" bind:value={formTitle} />
+      <input class="mwap-input" required placeholder="Event title…" bind:value={formTitle} />
     </label>
 
     <div class="field-row">
@@ -557,6 +548,17 @@
       <span>Location</span>
       <input class="mwap-input" placeholder="Address or room (optional)" bind:value={formLocation} />
     </label>
+
+    {#if calendarStore.isHousehold}
+      <label class="field">
+        <span>Collaborator Visibility</span>
+        <select class="mwap-input" bind:value={formShareVis}>
+          {#each Object.entries(SHARE_VISIBILITY_LABELS) as [k, label] (k)}
+            <option value={k}>{label}</option>
+          {/each}
+        </select>
+      </label>
+    {/if}
 
     <label class="field">
       <span>Recurrence (optional RRULE)</span>
@@ -591,56 +593,76 @@
   </form>
 </Dialog>
 
-<Dialog open={shiftModalOpen} title="Request Babysitting Shift" onClose={() => (shiftModalOpen = false)}>
-  {#if contributors.length === 0}
-    <p style="margin:0;color:var(--text-muted);">
-      No contributors invited yet. Invite a babysitter in <a href="/settings#contributors">Settings</a> first.
-    </p>
-  {:else}
-    <form class="event-form" onsubmit={sendShiftRequest}>
-      <label class="field">
-        <span>Contributor / Babysitter</span>
-        <select class="mwap-input" required bind:value={shiftContribId}>
-          {#each contributors as c (c.user_id)}
-            <option value={c.user_id}>{c.display_name} ({c.email})</option>
-          {/each}
-        </select>
-      </label>
-      <label class="field">
-        <span>Shift Title</span>
-        <input class="mwap-input" required bind:value={shiftTitle} />
-      </label>
-      <div class="field-row">
-        <label class="field">
-          <span>Start</span>
-          <input class="mwap-input" type="datetime-local" required bind:value={shiftStart} />
-        </label>
-        <label class="field">
-          <span>End</span>
-          <input class="mwap-input" type="datetime-local" required bind:value={shiftEnd} />
-        </label>
+<Dialog
+  open={Boolean(previewEvent)}
+  title={previewEvent?.title || 'Event Details'}
+  onClose={() => (previewEvent = null)}
+>
+  {#if previewEvent}
+    <div style="display:flex;flex-direction:column;gap:0.6rem;">
+      <div style="display:flex;gap:0.4rem;flex-wrap:wrap;">
+        <span class="cal-badge">{calendarNameForEvent(previewEvent)}</span>
+        <span class="cal-badge">Read-only</span>
       </div>
-      <label class="field">
-        <span>Location (optional)</span>
-        <input class="mwap-input" bind:value={shiftLocation} />
-      </label>
-      <label class="field">
-        <span>Notes</span>
-        <textarea class="mwap-input" rows="2" bind:value={shiftNotes}></textarea>
-      </label>
-      <div class="modal-actions">
-        <div style="margin-left:auto;display:flex;gap:0.5rem;">
-          <button type="button" class="mwap-btn" onclick={() => (shiftModalOpen = false)}>Cancel</button>
-          <button type="submit" class="mwap-btn mwap-btn-primary" disabled={shiftSaving}>
-            {shiftSaving ? 'Sending…' : 'Send Shift Request'}
-          </button>
+      <div style="font-size:0.9rem;">
+        {formatDateHeading(new Date(previewEvent.start_at), tz)} ·
+        {previewEvent.all_day
+          ? 'All day'
+          : `${formatTimeShort(previewEvent.start_at, tz)} – ${formatTimeShort(previewEvent.end_at, tz)}`}
+      </div>
+      {#if previewEvent.location}
+        <div style="font-size:0.88rem;color:var(--text-muted);">
+          <strong>Location:</strong> {previewEvent.location}
         </div>
+      {/if}
+      {#if previewEvent.description}
+        <p style="margin:0;font-size:0.88rem;color:var(--text-muted);white-space:pre-wrap;">
+          {previewEvent.description}
+        </p>
+      {/if}
+      <div style="display:flex;justify-content:flex-end;margin-top:0.25rem;">
+        <button type="button" class="mwap-btn" onclick={() => (previewEvent = null)}>Close</button>
       </div>
-    </form>
+    </div>
   {/if}
 </Dialog>
 
 <style>
+  .cal-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    align-items: center;
+  }
+  .cal-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.35rem 0.65rem;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    font-size: 0.84rem;
+    font-weight: 500;
+    cursor: pointer;
+    user-select: none;
+  }
+  .cal-chip.unchecked {
+    opacity: 0.5;
+  }
+  .chip-swatch {
+    width: 10px;
+    height: 10px;
+    border-radius: 999px;
+    flex-shrink: 0;
+  }
+  .chip-tag {
+    font-size: 0.72rem;
+    color: var(--text-muted);
+    background: var(--surface-2);
+    padding: 0.1rem 0.4rem;
+    border-radius: 999px;
+  }
   .month-grid {
     display: grid;
     grid-template-columns: repeat(7, minmax(0, 1fr));

@@ -58,18 +58,34 @@ const (
 	ShiftStatusCancelled = "cancelled"
 )
 
-// Profile represents a Calendar domain user profile with strict role separation.
-type Profile struct {
-	UserID      string    `json:"user_id"`
-	Email       string    `json:"email"`
-	DisplayName string    `json:"display_name"`
-	DomainRole  string    `json:"domain_role"` // admin | member | contributor
-	Timezone    string    `json:"timezone"`
+// Calendar represents a first-class calendar (either Main Shared Calendar or a collaborator's personal calendar).
+type Calendar struct {
+	ID          string    `json:"id"`
+	Name        string    `json:"name"`
+	Kind        string    `json:"kind"` // main | collaborator
+	OwnerUserID string    `json:"owner_user_id,omitempty"`
 	Color       string    `json:"color"`
-	InvitedBy   string    `json:"invited_by,omitempty"`
-	Active      bool      `json:"active"`
 	CreatedAt   time.Time `json:"created_at"`
 	UpdatedAt   time.Time `json:"updated_at"`
+
+	// Computed presentation fields for the requesting viewer
+	Writable    bool   `json:"writable,omitempty"`
+	AccessLevel string `json:"access_level,omitempty"` // full_details | titles_only | availability_only | none
+}
+
+// Profile represents a Calendar domain user profile with strict role separation.
+type Profile struct {
+	UserID             string    `json:"user_id"`
+	Email              string    `json:"email"`
+	DisplayName        string    `json:"display_name"`
+	DomainRole         string    `json:"domain_role"` // admin | member | contributor
+	MainCalendarAccess string    `json:"main_calendar_access"` // none | availability_only | titles_only | full_details
+	Timezone           string    `json:"timezone"`
+	Color              string    `json:"color"`
+	InvitedBy          string    `json:"invited_by,omitempty"`
+	Active             bool      `json:"active"`
+	CreatedAt          time.Time `json:"created_at"`
+	UpdatedAt          time.Time `json:"updated_at"`
 }
 
 // IsHousehold reports whether the profile belongs to a household admin or member.
@@ -87,9 +103,11 @@ func (p *Profile) IsContributor() bool {
 	return p != nil && p.DomainRole == RoleContributor
 }
 
-// Event represents a unified household calendar event.
+// Event represents a calendar event belonging to either the Main Shared Calendar
+// or a specific collaborator's separate personal calendar.
 type Event struct {
 	ID                 string         `json:"id"`
+	CalendarID         string         `json:"calendar_id"`
 	Title              string         `json:"title"`
 	Description        string         `json:"description,omitempty"`
 	Location           string         `json:"location,omitempty"`
@@ -100,6 +118,7 @@ type Event struct {
 	RRule              string         `json:"rrule,omitempty"`
 	Source             string         `json:"source"`
 	Visibility         string         `json:"visibility"`
+	ShareVisibility    string         `json:"share_visibility"` // inherit | private | availability_only | titles_only | full_details
 	ExternalID         string         `json:"external_id,omitempty"`
 	ExternalETag       string         `json:"external_etag,omitempty"`
 	ExternalCalendarID string         `json:"external_calendar_id,omitempty"`
@@ -112,13 +131,17 @@ type Event struct {
 	UpdatedAt          time.Time      `json:"updated_at"`
 
 	// Computed presentation fields (not persisted directly)
-	OccurrenceID string   `json:"occurrence_id,omitempty"`
-	HasConflict  bool     `json:"has_conflict,omitempty"`
-	ConflictIDs  []string `json:"conflict_ids,omitempty"`
+	OccurrenceID        string   `json:"occurrence_id,omitempty"`
+	HasConflict         bool     `json:"has_conflict,omitempty"`
+	ConflictIDs         []string `json:"conflict_ids,omitempty"`
+	ReadOnly            bool     `json:"read_only,omitempty"`
+	Redacted            bool     `json:"redacted,omitempty"`
+	EffectiveVisibility string   `json:"effective_visibility,omitempty"`
 }
 
 // EventFilter scopes event queries.
 type EventFilter struct {
+	CalendarID       string
 	Start            time.Time
 	End              time.Time
 	Source           string
@@ -280,7 +303,7 @@ func DefaultAvailability() map[string]DayWindow {
 // IsValidSource checks whether source is an allowed calendar.events.source value.
 func IsValidSource(source string) bool {
 	switch source {
-	case SourceLocal, SourceGoogle, SourceM365Busy, SourceBabysitter, SourceBooking, SourceAIEmail, SourceAIScreenshot:
+	case SourceLocal, SourceGoogle, SourceM365Busy, SourceBabysitter, SourceBooking, SourceAIEmail, SourceAIScreenshot, SourceCollaborator:
 		return true
 	default:
 		return false

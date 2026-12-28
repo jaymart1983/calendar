@@ -137,11 +137,12 @@ func (s *Service) SeedInvitedEmails(ctx context.Context) {
 func (s *Service) Register(mux *http.ServeMux, mcpSrv *mcp.Server) {
 	if mux != nil {
 		mux.Handle("GET /api/calendar/me", s.authSvc.RequireAuth(http.HandlerFunc(s.handleMe)))
-		mux.Handle("GET /api/calendar/events", s.requireHousehold(http.HandlerFunc(s.handleListEvents)))
-		mux.Handle("POST /api/calendar/events", s.requireHousehold(http.HandlerFunc(s.handleCreateEvent)))
-		mux.Handle("GET /api/calendar/events/{id}", s.requireHousehold(http.HandlerFunc(s.handleGetEvent)))
-		mux.Handle("PATCH /api/calendar/events/{id}", s.requireHousehold(http.HandlerFunc(s.handleUpdateEvent)))
-		mux.Handle("DELETE /api/calendar/events/{id}", s.requireHousehold(http.HandlerFunc(s.handleDeleteEvent)))
+		mux.Handle("GET /api/calendar/calendars", s.requireProfile(http.HandlerFunc(s.handleListCalendars)))
+		mux.Handle("GET /api/calendar/events", s.requireProfile(http.HandlerFunc(s.handleListEvents)))
+		mux.Handle("POST /api/calendar/events", s.requireProfile(http.HandlerFunc(s.handleCreateEvent)))
+		mux.Handle("GET /api/calendar/events/{id}", s.requireProfile(http.HandlerFunc(s.handleGetEvent)))
+		mux.Handle("PATCH /api/calendar/events/{id}", s.requireProfile(http.HandlerFunc(s.handleUpdateEvent)))
+		mux.Handle("DELETE /api/calendar/events/{id}", s.requireProfile(http.HandlerFunc(s.handleDeleteEvent)))
 		mux.Handle("GET /api/calendar/free-slots", s.requireHousehold(http.HandlerFunc(s.handleFreeSlots)))
 		mux.Handle("GET /api/calendar/triage", s.requireHousehold(http.HandlerFunc(s.handleListTriage)))
 		mux.Handle("POST /api/calendar/triage/{id}/approve", s.requireHousehold(http.HandlerFunc(s.handleApproveTriage)))
@@ -154,7 +155,7 @@ func (s *Service) Register(mux *http.ServeMux, mcpSrv *mcp.Server) {
 		s.registerGoogleIntegrationRoutes(mux)
 		s.registerICSFeedRoutes(mux)
 
-		// PR #3: Public booking (/book/[slug]), scoped contributor portal & screenshot AI import.
+		// PR #3/#5: Public booking (/book/[slug]), collaborator calendars & screenshot AI import.
 		s.registerBookingRoutes(mux)
 		s.registerContributorRoutes(mux)
 		s.registerImportRoutes(mux)
@@ -299,6 +300,30 @@ func (s *Service) requireProfile(next http.Handler) http.Handler {
 	}))
 }
 
+func (s *Service) ensureCollaboratorCalendar(ctx context.Context, prof *Profile) (*Calendar, error) {
+	if prof == nil {
+		return nil, ErrForbidden
+	}
+	if cal, err := s.store.GetCalendarByOwner(ctx, prof.UserID); err == nil {
+		return cal, nil
+	}
+	name := strings.TrimSpace(prof.DisplayName)
+	if name == "" {
+		name = "Collaborator"
+	}
+	color := prof.Color
+	if color == "" {
+		color = "#9333ea"
+	}
+	return s.store.UpsertCalendar(ctx, &Calendar{
+		ID:          "cal_" + prof.UserID,
+		Name:        name + "'s Calendar",
+		Kind:        CalendarKindCollaborator,
+		OwnerUserID: prof.UserID,
+		Color:       color,
+	})
+}
+
 func (s *Service) handleMe(w http.ResponseWriter, r *http.Request) {
 	u, _ := auth.UserFromContext(r.Context())
 	p, err := s.ResolveProfile(r.Context(), u)
@@ -307,51 +332,191 @@ func (s *Service) handleMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var pendingTriage int
-	var pendingShifts int
+	var ownCalendarID string
 	if p.IsHousehold() {
+		ownCalendarID = MainCalendarID
 		if items, err := s.store.ListTriageItems(r.Context(), TriageStatusPending); err == nil {
 			pendingTriage = len(items)
 		}
 	} else if p.IsContributor() {
-		if shifts, err := s.store.ListShiftRequests(r.Context(), p.UserID); err == nil {
-			for _, sr := range shifts {
-				if sr.Status == ShiftStatusPending {
-					pendingShifts++
-				}
-			}
+		if cal, err := s.ensureCollaboratorCalendar(r.Context(), p); err == nil && cal != nil {
+			ownCalendarID = cal.ID
 		}
 	}
+	access := p.MainCalendarAccess
+	if !IsValidMainCalendarAccess(access) {
+		access = AccessAvailabilityOnly
+	}
+	if p.IsHousehold() {
+		access = AccessFullDetails
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"profile":        p,
-		"is_household":   p.IsHousehold(),
-		"is_admin":       p.IsAdmin(),
-		"is_contributor": p.IsContributor(),
-		"pending_triage": pendingTriage,
-		"pending_shifts": pendingShifts,
+		"profile":              p,
+		"is_household":         p.IsHousehold(),
+		"is_admin":             p.IsAdmin(),
+		"is_collaborator":      p.IsContributor(),
+		"is_contributor":       p.IsContributor(),
+		"own_calendar_id":      ownCalendarID,
+		"main_calendar_access": access,
+		"pending_triage":       pendingTriage,
 	})
 }
 
-func (s *Service) handleListEvents(w http.ResponseWriter, r *http.Request) {
-	start, end := parseQueryRange(r, s.nowFn())
-	source := strings.TrimSpace(r.URL.Query().Get("source"))
-	raw, err := s.store.ListEvents(r.Context(), EventFilter{
-		Start:  start,
-		End:    end,
-		Source: source,
-	})
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "list_events_failed"})
+func (s *Service) handleListCalendars(w http.ResponseWriter, r *http.Request) {
+	prof, _ := profileFromContext(r.Context())
+	if prof.IsHousehold() {
+		// Ensure all active collaborator profiles have a calendar row.
+		if collabs, err := s.store.ListProfiles(r.Context(), RoleContributor); err == nil {
+			for i := range collabs {
+				_, _ = s.ensureCollaboratorCalendar(r.Context(), &collabs[i])
+			}
+		}
+		cals, err := s.store.ListCalendars(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "list_calendars_failed"})
+			return
+		}
+		for i := range cals {
+			cals[i].AccessLevel = AccessFullDetails
+			cals[i].Writable = cals[i].Kind == CalendarKindMain
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"calendars": cals})
 		return
 	}
-	expanded := ExpandEventsInRange(raw, start, end)
+
+	// Collaborator sees ONLY their own personal calendar + optionally Main Shared Calendar if access != none.
+	ownCal, err := s.ensureCollaboratorCalendar(r.Context(), prof)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "ensure_calendar_failed"})
+		return
+	}
+	ownCal.Writable = true
+	ownCal.AccessLevel = AccessFullDetails
+	out := []Calendar{*ownCal}
+
+	access := prof.MainCalendarAccess
+	if !IsValidMainCalendarAccess(access) {
+		access = AccessAvailabilityOnly
+	}
+	if access != AccessNone {
+		mainCal, err := s.store.GetCalendar(r.Context(), MainCalendarID)
+		if err != nil {
+			mainCal = &Calendar{
+				ID:    MainCalendarID,
+				Name:  "Main Shared Calendar",
+				Kind:  CalendarKindMain,
+				Color: "#2563eb",
+			}
+		}
+		mainCal.Writable = false
+		mainCal.AccessLevel = access
+		out = append([]Calendar{*mainCal}, out...)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"calendars": out})
+}
+
+func (s *Service) handleListEvents(w http.ResponseWriter, r *http.Request) {
+	prof, _ := profileFromContext(r.Context())
+	start, end := parseQueryRange(r, s.nowFn())
+	source := strings.TrimSpace(r.URL.Query().Get("source"))
+	calID := strings.TrimSpace(r.URL.Query().Get("calendar_id"))
+
+	if prof.IsHousehold() {
+		raw, err := s.store.ListEvents(r.Context(), EventFilter{
+			CalendarID: calID,
+			Start:      start,
+			End:        end,
+			Source:     source,
+		})
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "list_events_failed"})
+			return
+		}
+		expanded := ExpandEventsInRange(raw, start, end)
+		for i := range expanded {
+			if expanded[i].CalendarID == "" {
+				expanded[i].CalendarID = MainCalendarID
+			}
+			expanded[i].ReadOnly = expanded[i].CalendarID != MainCalendarID
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"events": expanded,
+			"start":  start,
+			"end":    end,
+		})
+		return
+	}
+
+	// STRICT server-side scoping & sanitization for collaborators!
+	ownCal, err := s.ensureCollaboratorCalendar(r.Context(), prof)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "ensure_calendar_failed"})
+		return
+	}
+	access := prof.MainCalendarAccess
+	if !IsValidMainCalendarAccess(access) {
+		access = AccessAvailabilityOnly
+	}
+
+	if calID != "" && calID != ownCal.ID && calID != MainCalendarID {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden_calendar"})
+		return
+	}
+	if calID == MainCalendarID && access == AccessNone {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "main_calendar_access_denied"})
+		return
+	}
+
+	var combined []Event
+	// 1. Collaborator's own separate calendar (full details, writable).
+	if calID == "" || calID == ownCal.ID {
+		ownRaw, err := s.store.ListEvents(r.Context(), EventFilter{
+			CalendarID: ownCal.ID,
+			Start:      start,
+			End:        end,
+			Source:     source,
+		})
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "list_events_failed"})
+			return
+		}
+		ownExpanded := ExpandEventsInRange(ownRaw, start, end)
+		for i := range ownExpanded {
+			ownExpanded[i].ReadOnly = false
+			ownExpanded[i].EffectiveVisibility = AccessFullDetails
+			combined = append(combined, ownExpanded[i])
+		}
+	}
+
+	// 2. Main Shared Calendar (read-only, strictly sanitized server-side per access + share_visibility).
+	if (calID == "" || calID == MainCalendarID) && access != AccessNone {
+		mainRaw, err := s.store.ListEvents(r.Context(), EventFilter{
+			CalendarID: MainCalendarID,
+			Start:      start,
+			End:        end,
+			Source:     source,
+		})
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "list_events_failed"})
+			return
+		}
+		mainExpanded := ExpandEventsInRange(mainRaw, start, end)
+		for _, ev := range mainExpanded {
+			if sanitized, visible := SanitizeEventForCollaborator(ev, access); visible {
+				combined = append(combined, sanitized)
+			}
+		}
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"events": expanded,
+		"events": combined,
 		"start":  start,
 		"end":    end,
 	})
 }
 
 func (s *Service) handleGetEvent(w http.ResponseWriter, r *http.Request) {
+	prof, _ := profileFromContext(r.Context())
 	id := strings.TrimSpace(r.PathValue("id"))
 	ev, err := s.store.GetEvent(r.Context(), id)
 	if errors.Is(err, ErrNotFound) {
@@ -362,21 +527,43 @@ func (s *Service) handleGetEvent(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "get_event_failed"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"event": ev})
+	if prof.IsHousehold() {
+		writeJSON(w, http.StatusOK, map[string]any{"event": ev})
+		return
+	}
+	ownCal, err := s.ensureCollaboratorCalendar(r.Context(), prof)
+	if err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
+		return
+	}
+	if ev.CalendarID == ownCal.ID && ev.OwnerUserID == prof.UserID {
+		ev.ReadOnly = false
+		writeJSON(w, http.StatusOK, map[string]any{"event": ev})
+		return
+	}
+	if ev.CalendarID == MainCalendarID || ev.CalendarID == "" {
+		if sanitized, ok := SanitizeEventForCollaborator(*ev, prof.MainCalendarAccess); ok {
+			writeJSON(w, http.StatusOK, map[string]any{"event": sanitized})
+			return
+		}
+	}
+	writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
 }
 
 type eventWriteRequest struct {
-	Title       string         `json:"title"`
-	Description string         `json:"description"`
-	Location    string         `json:"location"`
-	StartAt     string         `json:"start_at"`
-	EndAt       string         `json:"end_at"`
-	AllDay      bool           `json:"all_day"`
-	Timezone    string         `json:"timezone"`
-	RRule       string         `json:"rrule"`
-	Source      string         `json:"source"`
-	Visibility  string         `json:"visibility"`
-	Metadata    map[string]any `json:"metadata"`
+	CalendarID      string         `json:"calendar_id"`
+	Title           string         `json:"title"`
+	Description     string         `json:"description"`
+	Location        string         `json:"location"`
+	StartAt         string         `json:"start_at"`
+	EndAt           string         `json:"end_at"`
+	AllDay          bool           `json:"all_day"`
+	Timezone        string         `json:"timezone"`
+	RRule           string         `json:"rrule"`
+	Source          string         `json:"source"`
+	Visibility      string         `json:"visibility"`
+	ShareVisibility string         `json:"share_visibility"`
+	Metadata        map[string]any `json:"metadata"`
 }
 
 func (s *Service) handleCreateEvent(w http.ResponseWriter, r *http.Request) {
@@ -386,6 +573,24 @@ func (s *Service) handleCreateEvent(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
 		return
 	}
+	if prof.IsContributor() {
+		ev, err := s.createCollaboratorEvent(r.Context(), prof, req)
+		if errors.Is(err, ErrForbidden) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "collaborators can only create events on their own personal calendar"})
+			return
+		}
+		if errors.Is(err, ErrInvalidInput) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "create_event_failed"})
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"event": ev})
+		return
+	}
+
 	ev, err := s.createHouseholdEvent(r.Context(), prof, req)
 	if errors.Is(err, ErrInvalidInput) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -396,6 +601,64 @@ func (s *Service) handleCreateEvent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"event": ev})
+}
+
+func (s *Service) createCollaboratorEvent(ctx context.Context, prof *Profile, req eventWriteRequest) (*Event, error) {
+	ownCal, err := s.ensureCollaboratorCalendar(ctx, prof)
+	if err != nil {
+		return nil, err
+	}
+	// Collaborators may NEVER write to Main Shared Calendar or another user's calendar.
+	if req.CalendarID != "" && req.CalendarID != ownCal.ID {
+		return nil, ErrForbidden
+	}
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		return nil, ErrInvalidInput
+	}
+	startAt, err := time.Parse(time.RFC3339, strings.TrimSpace(req.StartAt))
+	if err != nil {
+		return nil, ErrInvalidInput
+	}
+	endAt, err := time.Parse(time.RFC3339, strings.TrimSpace(req.EndAt))
+	if err != nil || endAt.Before(startAt) {
+		return nil, ErrInvalidInput
+	}
+	tz := strings.TrimSpace(req.Timezone)
+	if tz == "" && prof.Timezone != "" {
+		tz = prof.Timezone
+	}
+	if tz == "" {
+		tz = "America/Chicago"
+	}
+	if rrule := strings.TrimSpace(req.RRule); rrule != "" {
+		if _, err := parseRRule(rrule); err != nil {
+			return nil, ErrInvalidInput
+		}
+	}
+	src := SourceCollaborator
+	if req.Source == SourceAIScreenshot {
+		src = SourceAIScreenshot
+	}
+	// Saved strictly to collaborator's own calendar — NEVER pushed to shared Google Calendar!
+	return s.store.CreateEvent(ctx, &Event{
+		CalendarID:      ownCal.ID,
+		Title:           title,
+		Description:     strings.TrimSpace(req.Description),
+		Location:        strings.TrimSpace(req.Location),
+		StartAt:         startAt.UTC(),
+		EndAt:           endAt.UTC(),
+		AllDay:          req.AllDay,
+		Timezone:        tz,
+		RRule:           strings.TrimSpace(req.RRule),
+		Source:          src,
+		Visibility:      VisibilityContributorOnly,
+		ShareVisibility: ShareVisibilityFullDetails,
+		OwnerUserID:     prof.UserID,
+		CreatedBy:       prof.UserID,
+		Status:          EventStatusConfirmed,
+		Metadata:        req.Metadata,
+	})
 }
 
 func (s *Service) createHouseholdEvent(ctx context.Context, prof *Profile, req eventWriteRequest) (*Event, error) {
@@ -429,6 +692,13 @@ func (s *Service) createHouseholdEvent(ctx context.Context, prof *Profile, req e
 	if vis == "" {
 		vis = VisibilityHousehold
 	}
+	shareVis := strings.TrimSpace(req.ShareVisibility)
+	if shareVis == "" {
+		shareVis = ShareVisibilityInherit
+	}
+	if !IsValidShareVisibility(shareVis) {
+		return nil, ErrInvalidInput
+	}
 	if rrule := strings.TrimSpace(req.RRule); rrule != "" {
 		if _, err := parseRRule(rrule); err != nil {
 			return nil, ErrInvalidInput
@@ -439,20 +709,22 @@ func (s *Service) createHouseholdEvent(ctx context.Context, prof *Profile, req e
 		ownerID = prof.UserID
 	}
 	created, err := s.store.CreateEvent(ctx, &Event{
-		Title:       title,
-		Description: strings.TrimSpace(req.Description),
-		Location:    strings.TrimSpace(req.Location),
-		StartAt:     startAt.UTC(),
-		EndAt:       endAt.UTC(),
-		AllDay:      req.AllDay,
-		Timezone:    tz,
-		RRule:       strings.TrimSpace(req.RRule),
-		Source:      source,
-		Visibility:  vis,
-		OwnerUserID: ownerID,
-		CreatedBy:   ownerID,
-		Status:      EventStatusConfirmed,
-		Metadata:    req.Metadata,
+		CalendarID:      MainCalendarID,
+		Title:           title,
+		Description:     strings.TrimSpace(req.Description),
+		Location:        strings.TrimSpace(req.Location),
+		StartAt:         startAt.UTC(),
+		EndAt:           endAt.UTC(),
+		AllDay:          req.AllDay,
+		Timezone:        tz,
+		RRule:           strings.TrimSpace(req.RRule),
+		Source:          source,
+		Visibility:      vis,
+		ShareVisibility: shareVis,
+		OwnerUserID:     ownerID,
+		CreatedBy:       ownerID,
+		Status:          EventStatusConfirmed,
+		Metadata:        req.Metadata,
 	})
 	if err != nil {
 		return nil, err
@@ -467,6 +739,7 @@ func (s *Service) createHouseholdEvent(ctx context.Context, prof *Profile, req e
 }
 
 func (s *Service) handleUpdateEvent(w http.ResponseWriter, r *http.Request) {
+	prof, _ := profileFromContext(r.Context())
 	id := strings.TrimSpace(r.PathValue("id"))
 	existing, err := s.store.GetEvent(r.Context(), id)
 	if errors.Is(err, ErrNotFound) {
@@ -477,6 +750,17 @@ func (s *Service) handleUpdateEvent(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "get_event_failed"})
 		return
 	}
+	if prof.IsContributor() {
+		ownCal, cerr := s.ensureCollaboratorCalendar(r.Context(), prof)
+		if cerr != nil || existing.CalendarID != ownCal.ID || existing.OwnerUserID != prof.UserID {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
+			return
+		}
+	} else if existing.CalendarID != "" && existing.CalendarID != MainCalendarID && !prof.IsAdmin() {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "cannot_edit_collaborator_calendar_event"})
+		return
+	}
+
 	var req map[string]any
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
@@ -517,6 +801,14 @@ func (s *Service) handleUpdateEvent(w http.ResponseWriter, r *http.Request) {
 	if v, ok := req["timezone"].(string); ok && strings.TrimSpace(v) != "" {
 		existing.Timezone = strings.TrimSpace(v)
 	}
+	if v, ok := req["share_visibility"].(string); ok && strings.TrimSpace(v) != "" && prof.IsHousehold() {
+		sv := strings.TrimSpace(v)
+		if !IsValidShareVisibility(sv) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_share_visibility"})
+			return
+		}
+		existing.ShareVisibility = sv
+	}
 	if v, ok := req["rrule"].(string); ok {
 		rr := strings.TrimSpace(v)
 		if rr != "" {
@@ -532,16 +824,19 @@ func (s *Service) handleUpdateEvent(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "update_event_failed"})
 		return
 	}
-	if s.pushEventHook != nil {
+	if s.pushEventHook != nil && (updated.CalendarID == "" || updated.CalendarID == MainCalendarID) {
 		if err := s.pushEventHook(r.Context(), updated); err != nil {
 			s.logger.Warn("google calendar push failed after update", "event_id", updated.ID, "err", err)
 		}
 	}
-	s.broadcastEvent("calendar.event.updated", updated.ID)
+	if updated.CalendarID == "" || updated.CalendarID == MainCalendarID {
+		s.broadcastEvent("calendar.event.updated", updated.ID)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"event": updated})
 }
 
 func (s *Service) handleDeleteEvent(w http.ResponseWriter, r *http.Request) {
+	prof, _ := profileFromContext(r.Context())
 	id := strings.TrimSpace(r.PathValue("id"))
 	existing, err := s.store.GetEvent(r.Context(), id)
 	if errors.Is(err, ErrNotFound) {
@@ -552,16 +847,28 @@ func (s *Service) handleDeleteEvent(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "get_event_failed"})
 		return
 	}
+	if prof.IsContributor() {
+		ownCal, cerr := s.ensureCollaboratorCalendar(r.Context(), prof)
+		if cerr != nil || existing.CalendarID != ownCal.ID || existing.OwnerUserID != prof.UserID {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
+			return
+		}
+	} else if existing.CalendarID != "" && existing.CalendarID != MainCalendarID && !prof.IsAdmin() {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "cannot_delete_collaborator_calendar_event"})
+		return
+	}
 	if err := s.store.DeleteEvent(r.Context(), id); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "delete_event_failed"})
 		return
 	}
-	if s.deleteEventHook != nil && existing.ExternalID != "" {
+	if s.deleteEventHook != nil && existing.ExternalID != "" && (existing.CalendarID == "" || existing.CalendarID == MainCalendarID) {
 		if err := s.deleteEventHook(r.Context(), existing); err != nil {
 			s.logger.Warn("google calendar delete failed", "event_id", existing.ID, "err", err)
 		}
 	}
-	s.broadcastEvent("calendar.event.deleted", id)
+	if existing.CalendarID == "" || existing.CalendarID == MainCalendarID {
+		s.broadcastEvent("calendar.event.deleted", id)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -584,7 +891,11 @@ func (s *Service) handleFreeSlots(w http.ResponseWriter, r *http.Request) {
 	if tz == "" && prof != nil {
 		tz = prof.Timezone
 	}
-	events, err := s.store.ListEvents(r.Context(), EventFilter{Start: start.Add(-24 * time.Hour), End: end.Add(24 * time.Hour)})
+	events, err := s.store.ListEvents(r.Context(), EventFilter{
+		CalendarID: MainCalendarID,
+		Start:      start.Add(-24 * time.Hour),
+		End:        end.Add(24 * time.Hour),
+	})
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "free_slots_failed"})
 		return

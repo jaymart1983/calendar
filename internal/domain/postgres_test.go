@@ -40,23 +40,40 @@ func TestPostgresStoreRoundTrip(t *testing.T) {
 		t.Fatalf("get profile: %+v err=%v", gotProf, err)
 	}
 
-	// Event CRUD
+	// Collaborator calendar upsert & event round-trip (migration 0008)
+	collabCal, err := st.UpsertCalendar(ctx, &Calendar{
+		ID:          "cal_pg_collab_1",
+		Name:        "Alex's Calendar",
+		Kind:        CalendarKindCollaborator,
+		OwnerUserID: "pg_collab_1",
+		Color:       "#9333ea",
+	})
+	if err != nil || collabCal.Kind != CalendarKindCollaborator {
+		t.Fatalf("upsert collaborator calendar: %+v err=%v", collabCal, err)
+	}
+
+	// Event CRUD on Main Shared Calendar with share_visibility
 	now := time.Now().UTC().Truncate(time.Second)
 	ev, err := st.CreateEvent(ctx, &Event{
-		Title:       "PG Verified Event",
-		StartAt:     now.Add(time.Hour),
-		EndAt:       now.Add(2 * time.Hour),
-		Timezone:    "America/Chicago",
-		Source:      SourceLocal,
-		Visibility:  VisibilityHousehold,
-		OwnerUserID: prof.UserID,
-		CreatedBy:   prof.UserID,
-		Status:      EventStatusConfirmed,
+		CalendarID:      MainCalendarID,
+		Title:           "PG Verified Event",
+		StartAt:         now.Add(time.Hour),
+		EndAt:           now.Add(2 * time.Hour),
+		Timezone:        "America/Chicago",
+		Source:          SourceLocal,
+		Visibility:      VisibilityHousehold,
+		ShareVisibility: ShareVisibilityTitlesOnly,
+		OwnerUserID:     prof.UserID,
+		CreatedBy:       prof.UserID,
+		Status:          EventStatusConfirmed,
 	})
 	if err != nil {
 		t.Fatalf("create event: %v", err)
 	}
-	listed, err := st.ListEvents(ctx, EventFilter{Start: now, End: now.Add(4 * time.Hour)})
+	if ev.CalendarID != MainCalendarID || ev.ShareVisibility != ShareVisibilityTitlesOnly {
+		t.Fatalf("unexpected calendar_id/share_visibility: %+v", ev)
+	}
+	listed, err := st.ListEvents(ctx, EventFilter{CalendarID: MainCalendarID, Start: now, End: now.Add(4 * time.Hour)})
 	if err != nil || len(listed) == 0 {
 		t.Fatalf("list events: len=%d err=%v", len(listed), err)
 	}

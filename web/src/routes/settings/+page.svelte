@@ -1,6 +1,6 @@
 <script lang="ts">
   import { apiFetch, ConnectedAiPanel, ProfileSettingsPanel, ThemePicker } from '@mwap/ui';
-  import { calendarStore } from '$lib/calendar.svelte';
+  import { ACCESS_LABELS, calendarStore, type MainCalendarAccess } from '$lib/calendar.svelte';
 
   interface GoogleStatus {
     connected: boolean;
@@ -45,10 +45,12 @@
     active: boolean;
   }
 
-  interface ContributorItem {
+  interface CollaboratorItem {
     user_id: string;
     email: string;
     display_name: string;
+    main_calendar_access: MainCalendarAccess;
+    color: string;
     timezone: string;
   }
 
@@ -78,10 +80,12 @@
   let newLinkApproval = $state(false);
   let bookingMsg = $state('');
 
-  // Contributors state
-  let contributors = $state<ContributorItem[]>([]);
+  // Collaborators & Shared Calendars state
+  let collaborators = $state<CollaboratorItem[]>([]);
   let inviteEmail = $state('');
   let inviteName = $state('');
+  let inviteColor = $state('#9333ea');
+  let inviteAccess = $state<MainCalendarAccess>('availability_only');
   let inviteMsg = $state('');
 
   async function loadIntegrations() {
@@ -117,10 +121,10 @@
       bookingLinks = [];
     }
     try {
-      const c = await apiFetch<{ contributors: ContributorItem[] }>('/api/calendar/contributors');
-      contributors = c.contributors || [];
+      const c = await apiFetch<{ collaborators: CollaboratorItem[] }>('/api/calendar/collaborators');
+      collaborators = c.collaborators || [];
     } catch {
-      contributors = [];
+      collaborators = [];
     }
   }
 
@@ -155,25 +159,42 @@
     await loadIntegrations();
   }
 
-  async function inviteContributor(e: SubmitEvent) {
+  async function inviteCollaborator(e: SubmitEvent) {
     e.preventDefault();
     if (!inviteEmail.trim()) return;
     inviteMsg = '';
     try {
-      await apiFetch('/api/calendar/contributors/invite', {
+      await apiFetch('/api/calendar/collaborators/invite', {
         method: 'POST',
         body: JSON.stringify({
           email: inviteEmail.trim(),
           display_name: inviteName.trim(),
+          color: inviteColor,
+          main_calendar_access: inviteAccess,
           timezone: calendarStore.timezone
         })
       });
-      inviteMsg = `Invited ${inviteEmail.trim()} as a scoped contributor (Google or Email+Password).`;
+      inviteMsg = `Invited ${inviteEmail.trim()} with their own separate calendar (Main Calendar access: ${ACCESS_LABELS[inviteAccess]}).`;
       inviteEmail = '';
       inviteName = '';
+      inviteAccess = 'availability_only';
       await loadIntegrations();
     } catch (err) {
-      inviteMsg = err instanceof Error ? err.message : 'Failed to invite contributor.';
+      inviteMsg = err instanceof Error ? err.message : 'Failed to invite collaborator.';
+    }
+  }
+
+  async function updateCollaboratorAccess(userId: string, access: MainCalendarAccess) {
+    inviteMsg = '';
+    try {
+      await apiFetch(`/api/calendar/collaborators/${encodeURIComponent(userId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ main_calendar_access: access })
+      });
+      inviteMsg = `Updated collaborator access to ${ACCESS_LABELS[access]}.`;
+      await loadIntegrations();
+    } catch (err) {
+      inviteMsg = err instanceof Error ? err.message : 'Failed to update permission.';
     }
   }
 
@@ -503,35 +524,58 @@
       {/if}
     </section>
 
-    <section id="contributors" class="mwap-card" style="padding:1.25rem;display:flex;flex-direction:column;gap:0.85rem;">
+    <section id="collaborators" class="mwap-card" style="padding:1.25rem;display:flex;flex-direction:column;gap:0.85rem;">
       <div>
-        <h2 style="margin:0 0 0.3rem;font-size:1.15rem;">Babysitters &amp; Scoped Contributors</h2>
+        <h2 style="margin:0 0 0.3rem;font-size:1.15rem;">Collaborators &amp; Shared Calendars</h2>
         <p style="margin:0;color:var(--text-muted);font-size:0.9rem;">
-          Contributors only see their own schedule &amp; assigned shift requests — zero access to household events, emails, or integrations.
+          Each invited collaborator gets their own separate personal calendar (never mixed into the Main Shared Calendar). Control what each collaborator can see on the Main Shared Calendar below (defaults to Availability Only / Free-Busy).
         </p>
       </div>
       {#if inviteMsg}
         <p style="margin:0;font-size:0.88rem;color:var(--accent);">{inviteMsg}</p>
       {/if}
       {#if calendarStore.isAdmin}
-        <form class="ics-form" onsubmit={inviteContributor}>
-          <input class="mwap-input" type="email" required placeholder="Contributor email" bind:value={inviteEmail} />
+        <form class="ics-form" onsubmit={inviteCollaborator}>
+          <input class="mwap-input" type="email" required placeholder="Collaborator email" bind:value={inviteEmail} />
           <input class="mwap-input" placeholder="Display name" bind:value={inviteName} />
+          <select class="mwap-input" bind:value={inviteAccess} aria-label="Main Shared Calendar access level">
+            {#each Object.entries(ACCESS_LABELS) as [k, label] (k)}
+              <option value={k}>{label}</option>
+            {/each}
+          </select>
+          <label style="display:inline-flex;align-items:center;gap:0.5rem;font-size:0.88rem;">
+            <span>Calendar color</span>
+            <input type="color" bind:value={inviteColor} style="height:36px;width:48px;border:0;background:transparent;" />
+          </label>
           <div>
-            <button type="submit" class="mwap-btn mwap-btn-primary">Invite Contributor</button>
+            <button type="submit" class="mwap-btn mwap-btn-primary">Invite Collaborator</button>
           </div>
         </form>
       {/if}
-      {#if contributors.length === 0}
-        <p style="margin:0;color:var(--text-muted);font-size:0.88rem;">No contributors invited yet.</p>
+      {#if collaborators.length === 0}
+        <p style="margin:0;color:var(--text-muted);font-size:0.88rem;">No collaborators invited yet.</p>
       {:else}
-        {#each contributors as c (c.user_id)}
-          <div class="integration-box" style="flex-direction:row;justify-content:space-between;align-items:center;">
-            <div>
+        {#each collaborators as c (c.user_id)}
+          <div class="integration-box" style="flex-direction:row;justify-content:space-between;align-items:center;flex-wrap:wrap;">
+            <div style="display:flex;align-items:center;gap:0.55rem;flex-wrap:wrap;">
+              <span style="width:12px;height:12px;border-radius:999px;background:{c.color || '#9333ea'};display:inline-block;"></span>
               <strong>{c.display_name}</strong>
-              <span style="margin-left:0.5rem;color:var(--text-muted);font-size:0.86rem;">{c.email}</span>
+              <span style="color:var(--text-muted);font-size:0.86rem;">{c.email}</span>
             </div>
-            <span class="cal-badge">contributor</span>
+            <label style="display:inline-flex;align-items:center;gap:0.45rem;font-size:0.84rem;">
+              <span style="color:var(--text-muted);">Main Calendar:</span>
+              <select
+                class="mwap-input"
+                style="width:auto;min-height:36px;"
+                value={c.main_calendar_access || 'availability_only'}
+                onchange={(e) =>
+                  updateCollaboratorAccess(c.user_id, (e.currentTarget as HTMLSelectElement).value as MainCalendarAccess)}
+              >
+                {#each Object.entries(ACCESS_LABELS) as [k, label] (k)}
+                  <option value={k}>{label}</option>
+                {/each}
+              </select>
+            </label>
           </div>
         {/each}
       {/if}
@@ -552,7 +596,7 @@
   <section id="notifications" class="mwap-card" style="padding:1.25rem;">
     <h2 style="margin:0 0 0.5rem;font-size:1.1rem;">Notifications</h2>
     <p style="margin:0;color:var(--text-muted);">
-      Booking confirmations, shift request updates, and AI triage notifications are delivered via the Calendar notification center and email when configured.
+      Booking confirmations and AI triage notifications are delivered via the Calendar notification center and email when configured.
     </p>
   </section>
 </section>

@@ -53,13 +53,31 @@ func TestPublicBookingEndToEndWithTurnstileAndICS(t *testing.T) {
 
 	_, adminCookie := h.createSessionCookie(t, "admin@example.com", "Admin", "admin", RoleAdmin)
 
-	// Seed an M365 busy block at 14:00-15:00Z (9:00-10:00 CDT) on Monday June 1.
+	// Seed an M365 busy block on Main Shared Calendar at 14:00-15:00Z (9:00-10:00 CDT).
 	_, _ = h.store.CreateEvent(context.Background(), &Event{
-		Title:      "Busy — Work",
-		StartAt:    time.Date(2026, 6, 1, 14, 0, 0, 0, time.UTC),
-		EndAt:      time.Date(2026, 6, 1, 15, 0, 0, 0, time.UTC),
-		Source:     SourceM365Busy,
-		Visibility: VisibilityBusyOnly,
+		CalendarID:      MainCalendarID,
+		Title:           "Busy — Work",
+		StartAt:         time.Date(2026, 6, 1, 14, 0, 0, 0, time.UTC),
+		EndAt:           time.Date(2026, 6, 1, 15, 0, 0, 0, time.UTC),
+		Source:          SourceM365Busy,
+		Visibility:      VisibilityBusyOnly,
+		ShareVisibility: ShareVisibilityAvailabilityOnly,
+	})
+
+	// Seed a collaborator personal calendar event at 15:00-16:00Z — MUST NOT block Main Shared Calendar public booking!
+	collabCal, _ := h.store.UpsertCalendar(context.Background(), &Calendar{
+		ID:          "cal_collab_1",
+		Name:        "Collaborator Calendar",
+		Kind:        CalendarKindCollaborator,
+		OwnerUserID: "collab_1",
+		Color:       "#9333ea",
+	})
+	_, _ = h.store.CreateEvent(context.Background(), &Event{
+		CalendarID: collabCal.ID,
+		Title:      "Collaborator Personal Class",
+		StartAt:    time.Date(2026, 6, 1, 15, 0, 0, 0, time.UTC),
+		EndAt:      time.Date(2026, 6, 1, 16, 0, 0, 0, time.UTC),
+		Source:     SourceCollaborator,
 	})
 
 	// Admin creates booking link /book/coffee-chat (30m, 0 buffer).
@@ -85,11 +103,11 @@ func TestPublicBookingEndToEndWithTurnstileAndICS(t *testing.T) {
 	if recInfo.Code != http.StatusOK || !strings.Contains(recInfo.Body.String(), "site-key-test") {
 		t.Fatalf("public info = %d, body = %s", recInfo.Code, recInfo.Body.String())
 	}
-	if strings.Contains(recInfo.Body.String(), "Busy — Work") {
+	if strings.Contains(recInfo.Body.String(), "Busy — Work") || strings.Contains(recInfo.Body.String(), "Collaborator Personal Class") {
 		t.Fatal("public booking info must never leak private events")
 	}
 
-	// Unauthenticated GET slots excludes M365 busy block (14:00-15:00Z).
+	// Unauthenticated GET slots excludes M365 busy block (14:00-15:00Z), but KEEPS 15:00Z open (collaborator calendar is separate!).
 	recSlots := httptest.NewRecorder()
 	h.mux.ServeHTTP(recSlots, httptest.NewRequest(http.MethodGet, "/api/public/book/coffee-chat/slots?start=2026-06-01T13:00:00Z&end=2026-06-01T18:00:00Z", nil))
 	if recSlots.Code != http.StatusOK {
@@ -99,13 +117,17 @@ func TestPublicBookingEndToEndWithTurnstileAndICS(t *testing.T) {
 		Slots []FreeSlot `json:"slots"`
 	}
 	_ = json.Unmarshal(recSlots.Body.Bytes(), &slotsResp)
-	if len(slotsResp.Slots) == 0 {
-		t.Fatal("expected open slots after 15:00Z")
-	}
+	found1500 := false
 	for _, sl := range slotsResp.Slots {
 		if sl.StartAt.Equal(time.Date(2026, 6, 1, 14, 0, 0, 0, time.UTC)) || sl.StartAt.Equal(time.Date(2026, 6, 1, 14, 30, 0, 0, time.UTC)) {
 			t.Fatalf("M365 busy slot %s should be blocked", sl.StartAt)
 		}
+		if sl.StartAt.Equal(time.Date(2026, 6, 1, 15, 0, 0, 0, time.UTC)) {
+			found1500 = true
+		}
+	}
+	if !found1500 {
+		t.Fatal("expected 15:00Z to be open for booking (collaborator personal calendar must not block Main Shared Calendar)")
 	}
 
 	// POST booking WITHOUT valid Turnstile MUST fail with 403.
@@ -116,7 +138,7 @@ func TestPublicBookingEndToEndWithTurnstileAndICS(t *testing.T) {
 		t.Fatalf("expected 403 for invalid turnstile, got %d", recBad.Code)
 	}
 
-	// POST booking WITH valid Turnstile succeeds, creates event + booking + .ics download link.
+	// POST booking WITH valid Turnstile succeeds, creates event DIRECTLY on Main Shared Calendar + .ics download link.
 	goodBook := `{"start_at":"2026-06-01T15:00:00Z","guest_name":"Guest User","guest_email":"guest@example.com","guest_notes":"Looking forward","turnstile_token":"valid-ts-token"}`
 	recGood := httptest.NewRecorder()
 	h.mux.ServeHTTP(recGood, httptest.NewRequest(http.MethodPost, "/api/public/book/coffee-chat", strings.NewReader(goodBook)))
@@ -131,6 +153,10 @@ func TestPublicBookingEndToEndWithTurnstileAndICS(t *testing.T) {
 	_ = json.Unmarshal(recGood.Body.Bytes(), &bookResp)
 	if !strings.Contains(bookResp.ICSContent, "BEGIN:VEVENT") || bookResp.ICSDownloadURL == "" {
 		t.Fatalf("expected valid ICS content & download URL, got %+v", bookResp)
+	}
+	bookedEv, err := h.store.GetEvent(context.Background(), bookResp.Booking.EventID)
+	if err != nil || bookedEv.CalendarID != MainCalendarID || bookedEv.Source != SourceBooking {
+		t.Fatalf("expected guest booking to land directly on Main Shared Calendar, got %+v err=%v", bookedEv, err)
 	}
 
 	// Download .ics using signed token works; tampered token returns 403.
@@ -153,7 +179,7 @@ func TestPublicBookingEndToEndWithTurnstileAndICS(t *testing.T) {
 	}
 }
 
-func TestStrictContributorAuthIsolationAndShiftWorkflow(t *testing.T) {
+func TestStrictCollaboratorIsolationSeparateCalendarsAndNoShifts(t *testing.T) {
 	h := newTestHarness(t)
 	h.cfg.GeminiAPIKey = "test-gemini-key"
 	fixedNow := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
@@ -165,7 +191,6 @@ func TestStrictContributorAuthIsolationAndShiftWorkflow(t *testing.T) {
 		items, _ := json.Marshal([]map[string]any{
 			{
 				"title":      "Biology 101 Lecture",
-				"kind":       "class",
 				"start_at":   "2026-06-02T14:00:00Z",
 				"end_at":     "2026-06-02T15:30:00Z",
 				"rrule":      "FREQ=WEEKLY;BYDAY=TU,TH",
@@ -183,38 +208,50 @@ func TestStrictContributorAuthIsolationAndShiftWorkflow(t *testing.T) {
 
 	_, adminCookie := h.createSessionCookie(t, "admin@example.com", "Admin", "admin", RoleAdmin)
 
-	// Admin invites Contributor A (babysitter-a@example.com) -> creates domain_role='contributor' + allowlists email.
-	invBody := `{"email":"sitter-a@example.com","display_name":"Sitter A"}`
-	reqInv := httptest.NewRequest(http.MethodPost, "/api/calendar/contributors/invite", strings.NewReader(invBody))
+	// Admin invites Collaborator A -> defaults to main_calendar_access='availability_only' + separate calendar.
+	invBody := `{"email":"collab-a@example.com","display_name":"Alex"}`
+	reqInv := httptest.NewRequest(http.MethodPost, "/api/calendar/collaborators/invite", strings.NewReader(invBody))
 	reqInv.AddCookie(adminCookie)
 	recInv := httptest.NewRecorder()
 	h.mux.ServeHTTP(recInv, reqInv)
 	if recInv.Code != http.StatusCreated {
-		t.Fatalf("invite contributor = %d, body = %s", recInv.Code, recInv.Body.String())
+		t.Fatalf("invite collaborator = %d, body = %s", recInv.Code, recInv.Body.String())
 	}
-	if !h.cfg.IsAllowedEmail("sitter-a@example.com") {
-		t.Fatal("invited contributor email must be allowlisted for invite-only Google/Password sign-in")
+	if !h.cfg.IsAllowedEmail("collab-a@example.com") {
+		t.Fatal("invited collaborator email must be allowlisted for invite-only Google/Password sign-in")
+	}
+	var invResp struct {
+		Collaborator Profile  `json:"collaborator"`
+		Calendar     Calendar `json:"calendar"`
+	}
+	_ = json.Unmarshal(recInv.Body.Bytes(), &invResp)
+	if invResp.Collaborator.MainCalendarAccess != AccessAvailabilityOnly {
+		t.Fatalf("default main_calendar_access = %q, want availability_only", invResp.Collaborator.MainCalendarAccess)
+	}
+	if invResp.Calendar.Kind != CalendarKindCollaborator || invResp.Calendar.ID == MainCalendarID {
+		t.Fatalf("expected dedicated separate calendar, got %+v", invResp.Calendar)
 	}
 
-	sitterA, sitterACookie := h.createSessionCookie(t, "sitter-a@example.com", "Sitter A", "member", RoleContributor)
-	sitterB, sitterBCookie := h.createSessionCookie(t, "sitter-b@example.com", "Sitter B", "member", RoleContributor)
+	collabA, collabACookie := h.createSessionCookie(t, "collab-a@example.com", "Alex", "member", RoleContributor)
+	collabB, collabBCookie := h.createSessionCookie(t, "collab-b@example.com", "Sam", "member", RoleContributor)
 
-	// Seed private household event & triage item.
-	_, _ = h.store.CreateEvent(context.Background(), &Event{
-		Title:   "Private Medical Appointment",
-		StartAt: fixedNow.Add(2 * time.Hour),
-		EndAt:   fixedNow.Add(3 * time.Hour),
-		Source:  SourceLocal,
-	})
+	// 1. Shift-request endpoints are completely removed (404).
+	for _, ep := range []string{"/api/calendar/shift-requests", "/api/contributor/shifts"} {
+		req := httptest.NewRequest(http.MethodGet, ep, nil)
+		req.AddCookie(adminCookie)
+		rec := httptest.NewRecorder()
+		h.mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("removed shift route %s returned %d, want 404", ep, rec.Code)
+		}
+	}
 
-	// 1. STRICT ISOLATION: Contributor A MUST receive 403 Forbidden on ALL household/admin endpoints!
+	// 2. STRICT ISOLATION: Collaborator A MUST receive 403 Forbidden on ALL admin/household-only endpoints!
 	forbiddenEndpoints := []struct {
 		method string
 		path   string
 		body   string
 	}{
-		{http.MethodGet, "/api/calendar/events", ""},
-		{http.MethodPost, "/api/calendar/events", `{"title":"Hack","start_at":"2026-06-02T10:00:00Z","end_at":"2026-06-02T11:00:00Z"}`},
 		{http.MethodGet, "/api/calendar/free-slots", ""},
 		{http.MethodGet, "/api/calendar/triage", ""},
 		{http.MethodPost, "/api/calendar/triage/scan", ""},
@@ -225,122 +262,79 @@ func TestStrictContributorAuthIsolationAndShiftWorkflow(t *testing.T) {
 		{http.MethodPost, "/api/integrations/ics-feeds", `{"name":"x","url":"https://example.com/a.ics"}`},
 		{http.MethodGet, "/api/calendar/booking-links", ""},
 		{http.MethodGet, "/api/calendar/bookings", ""},
-		{http.MethodGet, "/api/calendar/contributors", ""},
-		{http.MethodPost, "/api/calendar/contributors/invite", `{"email":"other@example.com"}`},
-		{http.MethodGet, "/api/calendar/shift-requests", ""},
+		{http.MethodGet, "/api/calendar/collaborators", ""},
+		{http.MethodPost, "/api/calendar/collaborators/invite", `{"email":"other@example.com"}`},
+		{http.MethodPatch, "/api/calendar/collaborators/" + collabA.ID, `{"main_calendar_access":"full_details"}`},
 	}
 	for _, tc := range forbiddenEndpoints {
 		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
-		req.AddCookie(sitterACookie)
+		req.AddCookie(collabACookie)
 		rec := httptest.NewRecorder()
 		h.mux.ServeHTTP(rec, req)
 		if rec.Code != http.StatusForbidden {
-			t.Fatalf("SECURITY FAILURE: contributor %s %s returned %d (want 403)", tc.method, tc.path, rec.Code)
+			t.Fatalf("SECURITY FAILURE: collaborator %s %s returned %d (want 403)", tc.method, tc.path, rec.Code)
 		}
 	}
 
-	// 2. Contributor A adds own availability + parses school schedule screenshot via Gemini.
-	availBody := `{"title":"Friday Evening Free","kind":"available","start_at":"2026-06-05T22:00:00Z","end_at":"2026-06-06T03:00:00Z"}`
-	reqAvail := httptest.NewRequest(http.MethodPost, "/api/contributor/availability", strings.NewReader(availBody))
-	reqAvail.AddCookie(sitterACookie)
-	recAvail := httptest.NewRecorder()
-	h.mux.ServeHTTP(recAvail, reqAvail)
-	if recAvail.Code != http.StatusCreated {
-		t.Fatalf("contributor create availability = %d: %s", recAvail.Code, recAvail.Body.String())
-	}
-	var availResp struct {
-		Block ContributorAvailability `json:"block"`
-	}
-	_ = json.Unmarshal(recAvail.Body.Bytes(), &availResp)
-
-	// Contributor B CANNOT edit or delete Contributor A's availability (403!).
-	reqCrossDel := httptest.NewRequest(http.MethodDelete, "/api/contributor/availability/"+availResp.Block.ID, nil)
-	reqCrossDel.AddCookie(sitterBCookie)
-	recCrossDel := httptest.NewRecorder()
-	h.mux.ServeHTTP(recCrossDel, reqCrossDel)
-	if recCrossDel.Code != http.StatusForbidden {
-		t.Fatalf("SECURITY FAILURE: contributor B deleted contributor A block with status %d (want 403)", recCrossDel.Code)
+	// 3. Collaborator A CANNOT write to Main Shared Calendar (403!), ONLY to their own separate calendar!
+	hackMainBody := `{"calendar_id":"main","title":"Injected Into Main","start_at":"2026-06-02T10:00:00Z","end_at":"2026-06-02T11:00:00Z"}`
+	reqHack := httptest.NewRequest(http.MethodPost, "/api/calendar/events", strings.NewReader(hackMainBody))
+	reqHack.AddCookie(collabACookie)
+	recHack := httptest.NewRecorder()
+	h.mux.ServeHTTP(recHack, reqHack)
+	if recHack.Code != http.StatusForbidden {
+		t.Fatalf("SECURITY FAILURE: collaborator posted to main calendar with status %d (want 403)", recHack.Code)
 	}
 
-	// Contributor A uploads school schedule screenshot -> Gemini parses editable blocks.
-	var mbuf bytes.Buffer
-	mw := multipart.NewWriter(&mbuf)
-	fw, _ := mw.CreateFormFile("image", "schedule.png")
-	_, _ = io.Copy(fw, bytes.NewReader(testPNGBytes))
-	_ = mw.Close()
-	reqParse := httptest.NewRequest(http.MethodPost, "/api/contributor/availability/parse-schedule", &mbuf)
-	reqParse.Header.Set("Content-Type", mw.FormDataContentType())
-	reqParse.AddCookie(sitterACookie)
-	recParse := httptest.NewRecorder()
-	h.mux.ServeHTTP(recParse, reqParse)
-	if recParse.Code != http.StatusOK || !strings.Contains(recParse.Body.String(), "Biology 101 Lecture") {
-		t.Fatalf("parse school schedule = %d, body = %s", recParse.Code, recParse.Body.String())
+	// Creating event without specifying main lands exclusively on Collaborator A's own calendar.
+	ownBody := `{"title":"Alex Chemistry Lab","start_at":"2026-06-02T10:00:00Z","end_at":"2026-06-02T11:00:00Z"}`
+	reqOwn := httptest.NewRequest(http.MethodPost, "/api/calendar/events", strings.NewReader(ownBody))
+	reqOwn.AddCookie(collabACookie)
+	recOwn := httptest.NewRecorder()
+	h.mux.ServeHTTP(recOwn, reqOwn)
+	if recOwn.Code != http.StatusCreated {
+		t.Fatalf("collaborator create own event = %d: %s", recOwn.Code, recOwn.Body.String())
+	}
+	var ownEvResp struct {
+		Event Event `json:"event"`
+	}
+	_ = json.Unmarshal(recOwn.Body.Bytes(), &ownEvResp)
+	if ownEvResp.Event.CalendarID == MainCalendarID || ownEvResp.Event.CalendarID != "cal_"+collabA.ID {
+		t.Fatalf("expected event on cal_%s, got %s", collabA.ID, ownEvResp.Event.CalendarID)
 	}
 
-	// Contributor A uses /api/calendar/import/commit -> MUST write ONLY to contributor_availability, NOT household calendar.events!
-	commitBody := `{"items":[{"title":"Biology 101 Lecture","kind":"class","start_at":"2026-06-02T14:00:00Z","end_at":"2026-06-02T15:30:00Z"}]}`
+	// Collaborator A AI screenshot import commits EXCLUSIVELY to Collaborator A's own calendar (NEVER main!).
+	commitBody := `{"items":[{"title":"Biology 101 Lecture","start_at":"2026-06-02T14:00:00Z","end_at":"2026-06-02T15:30:00Z"}]}`
 	reqCommit := httptest.NewRequest(http.MethodPost, "/api/calendar/import/commit", strings.NewReader(commitBody))
-	reqCommit.AddCookie(sitterACookie)
+	reqCommit.AddCookie(collabACookie)
 	recCommit := httptest.NewRecorder()
 	h.mux.ServeHTTP(recCommit, reqCommit)
-	if recCommit.Code != http.StatusCreated || !strings.Contains(recCommit.Body.String(), `"target":"contributor_availability"`) {
-		t.Fatalf("contributor import commit = %d, body = %s", recCommit.Code, recCommit.Body.String())
+	if recCommit.Code != http.StatusCreated || !strings.Contains(recCommit.Body.String(), `"target":"collaborator_calendar"`) {
+		t.Fatalf("collaborator import commit = %d, body = %s", recCommit.Code, recCommit.Body.String())
 	}
-	hhEventsBefore, _ := h.store.ListEvents(context.Background(), EventFilter{Source: SourceAIScreenshot})
-	if len(hhEventsBefore) != 0 {
-		t.Fatalf("contributor import must NEVER create household events, got %d", len(hhEventsBefore))
-	}
-
-	// 3. Household sends shift request to Sitter A; Sitter B cannot see or respond (403); Sitter A accepts -> creates babysitter event!
-	shiftBody, _ := json.Marshal(map[string]any{
-		"contributor_user_id": sitterA.ID,
-		"title":               "Date Night Babysitting",
-		"start_at":            "2026-06-05T23:00:00Z",
-		"end_at":              "2026-06-06T02:00:00Z",
-	})
-	reqShift := httptest.NewRequest(http.MethodPost, "/api/calendar/shift-requests", bytes.NewReader(shiftBody))
-	reqShift.AddCookie(adminCookie)
-	recShift := httptest.NewRecorder()
-	h.mux.ServeHTTP(recShift, reqShift)
-	if recShift.Code != http.StatusCreated {
-		t.Fatalf("create shift request = %d, body = %s", recShift.Code, recShift.Body.String())
-	}
-	var shiftResp struct {
-		Shift ShiftRequest `json:"shift"`
-	}
-	_ = json.Unmarshal(recShift.Body.Bytes(), &shiftResp)
-
-	// Sitter B sees 0 shifts and gets 403 responding to Sitter A's shift.
-	reqBShifts := httptest.NewRequest(http.MethodGet, "/api/contributor/shifts", nil)
-	reqBShifts.AddCookie(sitterBCookie)
-	recBShifts := httptest.NewRecorder()
-	h.mux.ServeHTTP(recBShifts, reqBShifts)
-	if strings.Contains(recBShifts.Body.String(), shiftResp.Shift.ID) {
-		t.Fatalf("SECURITY FAILURE: sitter B saw sitter A shift: %s", recBShifts.Body.String())
-	}
-	reqBResp := httptest.NewRequest(http.MethodPost, "/api/contributor/shifts/"+shiftResp.Shift.ID+"/respond", strings.NewReader(`{"action":"accept"}`))
-	reqBResp.AddCookie(sitterBCookie)
-	recBResp := httptest.NewRecorder()
-	h.mux.ServeHTTP(recBResp, reqBResp)
-	if recBResp.Code != http.StatusForbidden {
-		t.Fatalf("SECURITY FAILURE: sitter B responded to sitter A shift with %d (want 403)", recBResp.Code)
+	mainEvents, _ := h.store.ListEvents(context.Background(), EventFilter{CalendarID: MainCalendarID})
+	if len(mainEvents) != 0 {
+		t.Fatalf("collaborator events & AI imports must NEVER pollute Main Shared Calendar, found %d main events", len(mainEvents))
 	}
 
-	// Sitter A accepts -> creates household babysitter event!
-	reqAResp := httptest.NewRequest(http.MethodPost, "/api/contributor/shifts/"+shiftResp.Shift.ID+"/respond", strings.NewReader(`{"action":"accept"}`))
-	reqAResp.AddCookie(sitterACookie)
-	recAResp := httptest.NewRecorder()
-	h.mux.ServeHTTP(recAResp, reqAResp)
-	if recAResp.Code != http.StatusOK {
-		t.Fatalf("sitter A accept shift = %d, body = %s", recAResp.Code, recAResp.Body.String())
+	// 4. Collaborator B CANNOT view, edit, or delete Collaborator A's calendar or events (403!).
+	reqBListA := httptest.NewRequest(http.MethodGet, "/api/calendar/events?calendar_id=cal_"+collabA.ID, nil)
+	reqBListA.AddCookie(collabBCookie)
+	recBListA := httptest.NewRecorder()
+	h.mux.ServeHTTP(recBListA, reqBListA)
+	if recBListA.Code != http.StatusForbidden {
+		t.Fatalf("SECURITY FAILURE: collaborator B listed collaborator A calendar with %d (want 403)", recBListA.Code)
 	}
-	bsEvents, _ := h.store.ListEvents(context.Background(), EventFilter{Source: SourceBabysitter})
-	if len(bsEvents) != 1 || !strings.Contains(bsEvents[0].Title, "Date Night Babysitting") {
-		t.Fatalf("expected babysitter household event on accept, got %+v", bsEvents)
+	reqBDelA := httptest.NewRequest(http.MethodDelete, "/api/calendar/events/"+ownEvResp.Event.ID, nil)
+	reqBDelA.AddCookie(collabBCookie)
+	recBDelA := httptest.NewRecorder()
+	h.mux.ServeHTTP(recBDelA, reqBDelA)
+	if recBDelA.Code != http.StatusForbidden {
+		t.Fatalf("SECURITY FAILURE: collaborator B deleted collaborator A event with %d (want 403)", recBDelA.Code)
 	}
 
-	// Verify Contributor B's MCP PAT is also denied on household MCP tools.
-	bPAT := h.createPAT(t, sitterB.ID, []string{mcp.ScopeRead, mcp.ScopeWrite})
+	// 5. Collaborator B's MCP PAT is also denied on household MCP tools.
+	bPAT := h.createPAT(t, collabB.ID, []string{mcp.ScopeRead, mcp.ScopeWrite})
 	for _, tool := range []string{"calendar_list_events", "calendar_list_triage", "calendar_list_booking_links", "calendar_get_contributor_availability"} {
 		body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"` + tool + `","arguments":{}}}`
 		reqMCP := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
@@ -350,7 +344,7 @@ func TestStrictContributorAuthIsolationAndShiftWorkflow(t *testing.T) {
 		recMCP := httptest.NewRecorder()
 		h.mux.ServeHTTP(recMCP, reqMCP)
 		if !strings.Contains(recMCP.Body.String(), "forbidden") {
-			t.Fatalf("SECURITY FAILURE: contributor MCP tool %s was not forbidden: %s", tool, recMCP.Body.String())
+			t.Fatalf("SECURITY FAILURE: collaborator MCP tool %s was not forbidden: %s", tool, recMCP.Body.String())
 		}
 	}
 }
@@ -404,8 +398,8 @@ func TestHouseholdScreenshotAIImport(t *testing.T) {
 	if recCommit.Code != http.StatusCreated {
 		t.Fatalf("household import commit = %d, body = %s", recCommit.Code, recCommit.Body.String())
 	}
-	evs, _ := h.store.ListEvents(context.Background(), EventFilter{Source: SourceAIScreenshot})
-	if len(evs) != 1 || evs[0].Title != "Soccer Tournament Finals" {
-		t.Fatalf("expected ai_screenshot event committed, got %+v", evs)
+	evs, _ := h.store.ListEvents(context.Background(), EventFilter{CalendarID: MainCalendarID, Source: SourceAIScreenshot})
+	if len(evs) != 1 || evs[0].Title != "Soccer Tournament Finals" || evs[0].CalendarID != MainCalendarID {
+		t.Fatalf("expected ai_screenshot event committed to Main Shared Calendar, got %+v", evs)
 	}
 }

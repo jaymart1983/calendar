@@ -42,21 +42,26 @@ func (s *PostgresStore) UpsertProfile(ctx context.Context, p *Profile) (*Profile
 	if color == "" {
 		color = "#2563eb"
 	}
+	access := p.MainCalendarAccess
+	if !IsValidMainCalendarAccess(access) {
+		access = AccessAvailabilityOnly
+	}
 	var out Profile
 	err := s.pool.QueryRow(ctx, `
-		INSERT INTO calendar.profiles (user_id, email, display_name, domain_role, timezone, color, invited_by, active)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		INSERT INTO calendar.profiles (user_id, email, display_name, domain_role, main_calendar_access, timezone, color, invited_by, active)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 		ON CONFLICT (email) DO UPDATE SET
 			user_id = CASE WHEN EXCLUDED.user_id <> '' THEN EXCLUDED.user_id ELSE calendar.profiles.user_id END,
 			display_name = CASE WHEN EXCLUDED.display_name <> '' THEN EXCLUDED.display_name ELSE calendar.profiles.display_name END,
 			domain_role = EXCLUDED.domain_role,
+			main_calendar_access = EXCLUDED.main_calendar_access,
 			timezone = EXCLUDED.timezone,
 			color = EXCLUDED.color,
 			active = EXCLUDED.active,
 			updated_at = NOW()
-		RETURNING user_id, email, display_name, domain_role, timezone, color, invited_by, active, created_at, updated_at
-	`, uid, email, p.DisplayName, role, tz, color, p.InvitedBy, p.Active).Scan(
-		&out.UserID, &out.Email, &out.DisplayName, &out.DomainRole,
+		RETURNING user_id, email, display_name, domain_role, main_calendar_access, timezone, color, invited_by, active, created_at, updated_at
+	`, uid, email, p.DisplayName, role, access, tz, color, p.InvitedBy, p.Active).Scan(
+		&out.UserID, &out.Email, &out.DisplayName, &out.DomainRole, &out.MainCalendarAccess,
 		&out.Timezone, &out.Color, &out.InvitedBy, &out.Active, &out.CreatedAt, &out.UpdatedAt,
 	)
 	if err != nil {
@@ -68,10 +73,10 @@ func (s *PostgresStore) UpsertProfile(ctx context.Context, p *Profile) (*Profile
 func (s *PostgresStore) GetProfileByUserID(ctx context.Context, userID string) (*Profile, error) {
 	var out Profile
 	err := s.pool.QueryRow(ctx, `
-		SELECT user_id, email, display_name, domain_role, timezone, color, invited_by, active, created_at, updated_at
+		SELECT user_id, email, display_name, domain_role, main_calendar_access, timezone, color, invited_by, active, created_at, updated_at
 		FROM calendar.profiles WHERE user_id = $1
 	`, userID).Scan(
-		&out.UserID, &out.Email, &out.DisplayName, &out.DomainRole,
+		&out.UserID, &out.Email, &out.DisplayName, &out.DomainRole, &out.MainCalendarAccess,
 		&out.Timezone, &out.Color, &out.InvitedBy, &out.Active, &out.CreatedAt, &out.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -86,10 +91,10 @@ func (s *PostgresStore) GetProfileByUserID(ctx context.Context, userID string) (
 func (s *PostgresStore) GetProfileByEmail(ctx context.Context, email string) (*Profile, error) {
 	var out Profile
 	err := s.pool.QueryRow(ctx, `
-		SELECT user_id, email, display_name, domain_role, timezone, color, invited_by, active, created_at, updated_at
+		SELECT user_id, email, display_name, domain_role, main_calendar_access, timezone, color, invited_by, active, created_at, updated_at
 		FROM calendar.profiles WHERE email = $1
 	`, strings.ToLower(strings.TrimSpace(email))).Scan(
-		&out.UserID, &out.Email, &out.DisplayName, &out.DomainRole,
+		&out.UserID, &out.Email, &out.DisplayName, &out.DomainRole, &out.MainCalendarAccess,
 		&out.Timezone, &out.Color, &out.InvitedBy, &out.Active, &out.CreatedAt, &out.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -108,12 +113,12 @@ func (s *PostgresStore) ListProfiles(ctx context.Context, domainRole string) ([]
 	)
 	if domainRole != "" {
 		rows, err = s.pool.Query(ctx, `
-			SELECT user_id, email, display_name, domain_role, timezone, color, invited_by, active, created_at, updated_at
+			SELECT user_id, email, display_name, domain_role, main_calendar_access, timezone, color, invited_by, active, created_at, updated_at
 			FROM calendar.profiles WHERE domain_role = $1 ORDER BY email ASC
 		`, domainRole)
 	} else {
 		rows, err = s.pool.Query(ctx, `
-			SELECT user_id, email, display_name, domain_role, timezone, color, invited_by, active, created_at, updated_at
+			SELECT user_id, email, display_name, domain_role, main_calendar_access, timezone, color, invited_by, active, created_at, updated_at
 			FROM calendar.profiles ORDER BY email ASC
 		`)
 	}
@@ -124,10 +129,95 @@ func (s *PostgresStore) ListProfiles(ctx context.Context, domainRole string) ([]
 	var out []Profile
 	for rows.Next() {
 		var p Profile
-		if err := rows.Scan(&p.UserID, &p.Email, &p.DisplayName, &p.DomainRole, &p.Timezone, &p.Color, &p.InvitedBy, &p.Active, &p.CreatedAt, &p.UpdatedAt); err != nil {
+		if err := rows.Scan(&p.UserID, &p.Email, &p.DisplayName, &p.DomainRole, &p.MainCalendarAccess, &p.Timezone, &p.Color, &p.InvitedBy, &p.Active, &p.CreatedAt, &p.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) UpsertCalendar(ctx context.Context, c *Calendar) (*Calendar, error) {
+	id := strings.TrimSpace(c.ID)
+	if id == "" {
+		if c.Kind == CalendarKindMain {
+			id = MainCalendarID
+		} else if c.OwnerUserID != "" {
+			id = "cal_" + c.OwnerUserID
+		} else {
+			id = newID("cal")
+		}
+	}
+	color := c.Color
+	if color == "" {
+		color = "#9333ea"
+	}
+	var out Calendar
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO calendar.calendars (id, name, kind, owner_user_id, color)
+		VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (id) DO UPDATE SET
+			name = EXCLUDED.name,
+			color = EXCLUDED.color,
+			owner_user_id = CASE WHEN EXCLUDED.owner_user_id <> '' THEN EXCLUDED.owner_user_id ELSE calendar.calendars.owner_user_id END,
+			updated_at = NOW()
+		RETURNING id, name, kind, owner_user_id, color, created_at, updated_at
+	`, id, c.Name, c.Kind, c.OwnerUserID, color).Scan(
+		&out.ID, &out.Name, &out.Kind, &out.OwnerUserID, &out.Color, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (s *PostgresStore) GetCalendar(ctx context.Context, id string) (*Calendar, error) {
+	var out Calendar
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, name, kind, owner_user_id, color, created_at, updated_at
+		FROM calendar.calendars WHERE id = $1
+	`, id).Scan(&out.ID, &out.Name, &out.Kind, &out.OwnerUserID, &out.Color, &out.CreatedAt, &out.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (s *PostgresStore) GetCalendarByOwner(ctx context.Context, ownerUserID string) (*Calendar, error) {
+	var out Calendar
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, name, kind, owner_user_id, color, created_at, updated_at
+		FROM calendar.calendars WHERE kind = 'collaborator' AND owner_user_id = $1 LIMIT 1
+	`, ownerUserID).Scan(&out.ID, &out.Name, &out.Kind, &out.OwnerUserID, &out.Color, &out.CreatedAt, &out.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (s *PostgresStore) ListCalendars(ctx context.Context) ([]Calendar, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, name, kind, owner_user_id, color, created_at, updated_at
+		FROM calendar.calendars
+		ORDER BY CASE WHEN kind = 'main' THEN 0 ELSE 1 END, name ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Calendar
+	for rows.Next() {
+		var c Calendar
+		if err := rows.Scan(&c.ID, &c.Name, &c.Kind, &c.OwnerUserID, &c.Color, &c.CreatedAt, &c.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
 	}
 	return out, rows.Err()
 }
@@ -136,6 +226,10 @@ func (s *PostgresStore) CreateEvent(ctx context.Context, ev *Event) (*Event, err
 	id := ev.ID
 	if id == "" {
 		id = newID("evt")
+	}
+	calID := ev.CalendarID
+	if calID == "" {
+		calID = MainCalendarID
 	}
 	metaBytes, _ := json.Marshal(ev.Metadata)
 	if len(metaBytes) == 0 || string(metaBytes) == "null" {
@@ -149,6 +243,10 @@ func (s *PostgresStore) CreateEvent(ctx context.Context, ev *Event) (*Event, err
 	if vis == "" {
 		vis = VisibilityHousehold
 	}
+	shareVis := ev.ShareVisibility
+	if !IsValidShareVisibility(shareVis) {
+		shareVis = ShareVisibilityInherit
+	}
 	status := ev.Status
 	if status == "" {
 		status = EventStatusConfirmed
@@ -161,19 +259,19 @@ func (s *PostgresStore) CreateEvent(ctx context.Context, ev *Event) (*Event, err
 	var rawMeta []byte
 	err := s.pool.QueryRow(ctx, `
 		INSERT INTO calendar.events (
-			id, title, description, location, start_at, end_at, all_day, timezone, rrule,
-			source, visibility, external_id, external_etag, external_calendar_id, ics_feed_id,
+			id, calendar_id, title, description, location, start_at, end_at, all_day, timezone, rrule,
+			source, visibility, share_visibility, external_id, external_etag, external_calendar_id, ics_feed_id,
 			owner_user_id, created_by, status, metadata
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
-		RETURNING id, title, description, location, start_at, end_at, all_day, timezone, rrule,
-		          source, visibility, external_id, external_etag, external_calendar_id, ics_feed_id,
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
+		RETURNING id, calendar_id, title, description, location, start_at, end_at, all_day, timezone, rrule,
+		          source, visibility, share_visibility, external_id, external_etag, external_calendar_id, ics_feed_id,
 		          owner_user_id, created_by, status, metadata, created_at, updated_at
-	`, id, ev.Title, ev.Description, ev.Location, ev.StartAt.UTC(), ev.EndAt.UTC(), ev.AllDay, tz, ev.RRule,
-		source, vis, ev.ExternalID, ev.ExternalETag, ev.ExternalCalendarID, ev.ICSFeedID,
+	`, id, calID, ev.Title, ev.Description, ev.Location, ev.StartAt.UTC(), ev.EndAt.UTC(), ev.AllDay, tz, ev.RRule,
+		source, vis, shareVis, ev.ExternalID, ev.ExternalETag, ev.ExternalCalendarID, ev.ICSFeedID,
 		ev.OwnerUserID, ev.CreatedBy, status, metaBytes,
 	).Scan(
-		&out.ID, &out.Title, &out.Description, &out.Location, &out.StartAt, &out.EndAt, &out.AllDay, &out.Timezone, &out.RRule,
-		&out.Source, &out.Visibility, &out.ExternalID, &out.ExternalETag, &out.ExternalCalendarID, &out.ICSFeedID,
+		&out.ID, &out.CalendarID, &out.Title, &out.Description, &out.Location, &out.StartAt, &out.EndAt, &out.AllDay, &out.Timezone, &out.RRule,
+		&out.Source, &out.Visibility, &out.ShareVisibility, &out.ExternalID, &out.ExternalETag, &out.ExternalCalendarID, &out.ICSFeedID,
 		&out.OwnerUserID, &out.CreatedBy, &out.Status, &rawMeta, &out.CreatedAt, &out.UpdatedAt,
 	)
 	if err != nil {
@@ -188,23 +286,31 @@ func (s *PostgresStore) UpdateEvent(ctx context.Context, ev *Event) (*Event, err
 	if len(metaBytes) == 0 || string(metaBytes) == "null" {
 		metaBytes = []byte("{}")
 	}
+	calID := ev.CalendarID
+	if calID == "" {
+		calID = MainCalendarID
+	}
+	shareVis := ev.ShareVisibility
+	if !IsValidShareVisibility(shareVis) {
+		shareVis = ShareVisibilityInherit
+	}
 	var out Event
 	var rawMeta []byte
 	err := s.pool.QueryRow(ctx, `
 		UPDATE calendar.events SET
-			title=$2, description=$3, location=$4, start_at=$5, end_at=$6, all_day=$7, timezone=$8, rrule=$9,
-			source=$10, visibility=$11, external_id=$12, external_etag=$13, external_calendar_id=$14, ics_feed_id=$15,
-			status=$16, metadata=$17, updated_at=NOW()
+			calendar_id=$2, title=$3, description=$4, location=$5, start_at=$6, end_at=$7, all_day=$8, timezone=$9, rrule=$10,
+			source=$11, visibility=$12, share_visibility=$13, external_id=$14, external_etag=$15, external_calendar_id=$16, ics_feed_id=$17,
+			status=$18, metadata=$19, updated_at=NOW()
 		WHERE id=$1
-		RETURNING id, title, description, location, start_at, end_at, all_day, timezone, rrule,
-		          source, visibility, external_id, external_etag, external_calendar_id, ics_feed_id,
+		RETURNING id, calendar_id, title, description, location, start_at, end_at, all_day, timezone, rrule,
+		          source, visibility, share_visibility, external_id, external_etag, external_calendar_id, ics_feed_id,
 		          owner_user_id, created_by, status, metadata, created_at, updated_at
-	`, ev.ID, ev.Title, ev.Description, ev.Location, ev.StartAt.UTC(), ev.EndAt.UTC(), ev.AllDay, ev.Timezone, ev.RRule,
-		ev.Source, ev.Visibility, ev.ExternalID, ev.ExternalETag, ev.ExternalCalendarID, ev.ICSFeedID,
+	`, ev.ID, calID, ev.Title, ev.Description, ev.Location, ev.StartAt.UTC(), ev.EndAt.UTC(), ev.AllDay, ev.Timezone, ev.RRule,
+		ev.Source, ev.Visibility, shareVis, ev.ExternalID, ev.ExternalETag, ev.ExternalCalendarID, ev.ICSFeedID,
 		ev.Status, metaBytes,
 	).Scan(
-		&out.ID, &out.Title, &out.Description, &out.Location, &out.StartAt, &out.EndAt, &out.AllDay, &out.Timezone, &out.RRule,
-		&out.Source, &out.Visibility, &out.ExternalID, &out.ExternalETag, &out.ExternalCalendarID, &out.ICSFeedID,
+		&out.ID, &out.CalendarID, &out.Title, &out.Description, &out.Location, &out.StartAt, &out.EndAt, &out.AllDay, &out.Timezone, &out.RRule,
+		&out.Source, &out.Visibility, &out.ShareVisibility, &out.ExternalID, &out.ExternalETag, &out.ExternalCalendarID, &out.ICSFeedID,
 		&out.OwnerUserID, &out.CreatedBy, &out.Status, &rawMeta, &out.CreatedAt, &out.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -221,13 +327,13 @@ func (s *PostgresStore) GetEvent(ctx context.Context, id string) (*Event, error)
 	var out Event
 	var rawMeta []byte
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, title, description, location, start_at, end_at, all_day, timezone, rrule,
-		       source, visibility, external_id, external_etag, external_calendar_id, ics_feed_id,
+		SELECT id, calendar_id, title, description, location, start_at, end_at, all_day, timezone, rrule,
+		       source, visibility, share_visibility, external_id, external_etag, external_calendar_id, ics_feed_id,
 		       owner_user_id, created_by, status, metadata, created_at, updated_at
 		FROM calendar.events WHERE id=$1
 	`, id).Scan(
-		&out.ID, &out.Title, &out.Description, &out.Location, &out.StartAt, &out.EndAt, &out.AllDay, &out.Timezone, &out.RRule,
-		&out.Source, &out.Visibility, &out.ExternalID, &out.ExternalETag, &out.ExternalCalendarID, &out.ICSFeedID,
+		&out.ID, &out.CalendarID, &out.Title, &out.Description, &out.Location, &out.StartAt, &out.EndAt, &out.AllDay, &out.Timezone, &out.RRule,
+		&out.Source, &out.Visibility, &out.ShareVisibility, &out.ExternalID, &out.ExternalETag, &out.ExternalCalendarID, &out.ICSFeedID,
 		&out.OwnerUserID, &out.CreatedBy, &out.Status, &rawMeta, &out.CreatedAt, &out.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -244,15 +350,15 @@ func (s *PostgresStore) GetEventByExternalID(ctx context.Context, calendarID, ex
 	var out Event
 	var rawMeta []byte
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, title, description, location, start_at, end_at, all_day, timezone, rrule,
-		       source, visibility, external_id, external_etag, external_calendar_id, ics_feed_id,
+		SELECT id, calendar_id, title, description, location, start_at, end_at, all_day, timezone, rrule,
+		       source, visibility, share_visibility, external_id, external_etag, external_calendar_id, ics_feed_id,
 		       owner_user_id, created_by, status, metadata, created_at, updated_at
 		FROM calendar.events
 		WHERE external_id = $1 AND ($2 = '' OR external_calendar_id = $2)
 		LIMIT 1
 	`, externalID, calendarID).Scan(
-		&out.ID, &out.Title, &out.Description, &out.Location, &out.StartAt, &out.EndAt, &out.AllDay, &out.Timezone, &out.RRule,
-		&out.Source, &out.Visibility, &out.ExternalID, &out.ExternalETag, &out.ExternalCalendarID, &out.ICSFeedID,
+		&out.ID, &out.CalendarID, &out.Title, &out.Description, &out.Location, &out.StartAt, &out.EndAt, &out.AllDay, &out.Timezone, &out.RRule,
+		&out.Source, &out.Visibility, &out.ShareVisibility, &out.ExternalID, &out.ExternalETag, &out.ExternalCalendarID, &out.ICSFeedID,
 		&out.OwnerUserID, &out.CreatedBy, &out.Status, &rawMeta, &out.CreatedAt, &out.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -267,16 +373,17 @@ func (s *PostgresStore) GetEventByExternalID(ctx context.Context, calendarID, ex
 
 func (s *PostgresStore) ListEvents(ctx context.Context, filter EventFilter) ([]Event, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, title, description, location, start_at, end_at, all_day, timezone, rrule,
-		       source, visibility, external_id, external_etag, external_calendar_id, ics_feed_id,
+		SELECT id, calendar_id, title, description, location, start_at, end_at, all_day, timezone, rrule,
+		       source, visibility, share_visibility, external_id, external_etag, external_calendar_id, ics_feed_id,
 		       owner_user_id, created_by, status, metadata, created_at, updated_at
 		FROM calendar.events
 		WHERE ($1::bool OR status <> 'cancelled')
-		  AND ($2 = '' OR source = $2)
-		  AND ($3 = '' OR ics_feed_id = $3)
-		  AND (rrule <> '' OR (($4::timestamptz IS NULL OR end_at >= $4) AND ($5::timestamptz IS NULL OR start_at < $5)))
+		  AND ($2 = '' OR calendar_id = $2)
+		  AND ($3 = '' OR source = $3)
+		  AND ($4 = '' OR ics_feed_id = $4)
+		  AND (rrule <> '' OR (($5::timestamptz IS NULL OR end_at >= $5) AND ($6::timestamptz IS NULL OR start_at < $6)))
 		ORDER BY start_at ASC
-	`, filter.IncludeCancelled, filter.Source, filter.ICSFeedID, nullTime(filter.Start), nullTime(filter.End))
+	`, filter.IncludeCancelled, filter.CalendarID, filter.Source, filter.ICSFeedID, nullTime(filter.Start), nullTime(filter.End))
 	if err != nil {
 		return nil, err
 	}
@@ -286,8 +393,8 @@ func (s *PostgresStore) ListEvents(ctx context.Context, filter EventFilter) ([]E
 		var ev Event
 		var rawMeta []byte
 		if err := rows.Scan(
-			&ev.ID, &ev.Title, &ev.Description, &ev.Location, &ev.StartAt, &ev.EndAt, &ev.AllDay, &ev.Timezone, &ev.RRule,
-			&ev.Source, &ev.Visibility, &ev.ExternalID, &ev.ExternalETag, &ev.ExternalCalendarID, &ev.ICSFeedID,
+			&ev.ID, &ev.CalendarID, &ev.Title, &ev.Description, &ev.Location, &ev.StartAt, &ev.EndAt, &ev.AllDay, &ev.Timezone, &ev.RRule,
+			&ev.Source, &ev.Visibility, &ev.ShareVisibility, &ev.ExternalID, &ev.ExternalETag, &ev.ExternalCalendarID, &ev.ICSFeedID,
 			&ev.OwnerUserID, &ev.CreatedBy, &ev.Status, &rawMeta, &ev.CreatedAt, &ev.UpdatedAt,
 		); err != nil {
 			return nil, err

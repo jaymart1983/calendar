@@ -19,6 +19,12 @@ type Store interface {
 	GetProfileByEmail(ctx context.Context, email string) (*Profile, error)
 	ListProfiles(ctx context.Context, domainRole string) ([]Profile, error)
 
+	// First-class calendars (Main Shared Calendar + per-collaborator personal calendars)
+	UpsertCalendar(ctx context.Context, c *Calendar) (*Calendar, error)
+	GetCalendar(ctx context.Context, id string) (*Calendar, error)
+	GetCalendarByOwner(ctx context.Context, ownerUserID string) (*Calendar, error)
+	ListCalendars(ctx context.Context) ([]Calendar, error)
+
 	// Unified events
 	CreateEvent(ctx context.Context, ev *Event) (*Event, error)
 	UpdateEvent(ctx context.Context, ev *Event) (*Event, error)
@@ -81,6 +87,7 @@ func newID(prefix string) string {
 // MemoryStore is a concurrency-safe in-memory implementation of Store for tests and zero-DB dev.
 type MemoryStore struct {
 	mu           sync.RWMutex
+	calendars    map[string]*Calendar
 	profiles     map[string]*Profile
 	events       map[string]*Event
 	google       map[string]*GoogleIntegration
@@ -92,9 +99,20 @@ type MemoryStore struct {
 	shifts       map[string]*ShiftRequest
 }
 
-// NewMemoryStore creates an empty MemoryStore.
+// NewMemoryStore creates an empty MemoryStore pre-seeded with the Main Shared Calendar.
 func NewMemoryStore() *MemoryStore {
+	now := time.Now().UTC()
 	return &MemoryStore{
+		calendars: map[string]*Calendar{
+			MainCalendarID: {
+				ID:        MainCalendarID,
+				Name:      "Main Shared Calendar",
+				Kind:      CalendarKindMain,
+				Color:     "#2563eb",
+				CreatedAt: now,
+				UpdatedAt: now,
+			},
+		},
 		profiles:     make(map[string]*Profile),
 		events:       make(map[string]*Event),
 		google:       make(map[string]*GoogleIntegration),
@@ -160,6 +178,13 @@ func (m *MemoryStore) UpsertProfile(_ context.Context, p *Profile) (*Profile, er
 	if cp.DomainRole == "" {
 		cp.DomainRole = RoleMember
 	}
+	if !IsValidMainCalendarAccess(cp.MainCalendarAccess) {
+		if existing != nil && IsValidMainCalendarAccess(existing.MainCalendarAccess) {
+			cp.MainCalendarAccess = existing.MainCalendarAccess
+		} else {
+			cp.MainCalendarAccess = AccessAvailabilityOnly
+		}
+	}
 	if existing != nil {
 		if existing.UserID != cp.UserID && cp.UserID != "" {
 			delete(m.profiles, existing.UserID)
@@ -220,6 +245,73 @@ func (m *MemoryStore) ListProfiles(_ context.Context, domainRole string) ([]Prof
 	return out, nil
 }
 
+func (m *MemoryStore) UpsertCalendar(_ context.Context, c *Calendar) (*Calendar, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now().UTC()
+	cp := *c
+	if cp.ID == "" {
+		if cp.Kind == CalendarKindMain {
+			cp.ID = MainCalendarID
+		} else if cp.OwnerUserID != "" {
+			cp.ID = "cal_" + cp.OwnerUserID
+		} else {
+			cp.ID = newID("cal")
+		}
+	}
+	if cp.Color == "" {
+		cp.Color = "#9333ea"
+	}
+	if existing, ok := m.calendars[cp.ID]; ok {
+		cp.CreatedAt = existing.CreatedAt
+	} else {
+		cp.CreatedAt = now
+	}
+	cp.UpdatedAt = now
+	m.calendars[cp.ID] = &cp
+	out := cp
+	return &out, nil
+}
+
+func (m *MemoryStore) GetCalendar(_ context.Context, id string) (*Calendar, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	c, ok := m.calendars[id]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	cp := *c
+	return &cp, nil
+}
+
+func (m *MemoryStore) GetCalendarByOwner(_ context.Context, ownerUserID string) (*Calendar, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, c := range m.calendars {
+		if c.Kind == CalendarKindCollaborator && c.OwnerUserID == ownerUserID {
+			cp := *c
+			return &cp, nil
+		}
+	}
+	return nil, ErrNotFound
+}
+
+func (m *MemoryStore) ListCalendars(_ context.Context) ([]Calendar, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]Calendar, 0, len(m.calendars))
+	for _, c := range m.calendars {
+		out = append(out, *c)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Kind != out[j].Kind {
+			return out[i].Kind == CalendarKindMain
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out, nil
+}
+
 func (m *MemoryStore) CreateEvent(_ context.Context, ev *Event) (*Event, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -228,11 +320,17 @@ func (m *MemoryStore) CreateEvent(_ context.Context, ev *Event) (*Event, error) 
 	if cp.ID == "" {
 		cp.ID = newID("evt")
 	}
+	if cp.CalendarID == "" {
+		cp.CalendarID = MainCalendarID
+	}
 	if cp.Source == "" {
 		cp.Source = SourceLocal
 	}
 	if cp.Visibility == "" {
 		cp.Visibility = VisibilityHousehold
+	}
+	if !IsValidShareVisibility(cp.ShareVisibility) {
+		cp.ShareVisibility = ShareVisibilityInherit
 	}
 	if cp.Status == "" {
 		cp.Status = EventStatusConfirmed
@@ -259,6 +357,18 @@ func (m *MemoryStore) UpdateEvent(_ context.Context, ev *Event) (*Event, error) 
 		return nil, ErrNotFound
 	}
 	cp := *ev
+	if cp.CalendarID == "" {
+		cp.CalendarID = existing.CalendarID
+		if cp.CalendarID == "" {
+			cp.CalendarID = MainCalendarID
+		}
+	}
+	if !IsValidShareVisibility(cp.ShareVisibility) {
+		cp.ShareVisibility = existing.ShareVisibility
+		if cp.ShareVisibility == "" {
+			cp.ShareVisibility = ShareVisibilityInherit
+		}
+	}
 	cp.StartAt = cp.StartAt.UTC()
 	cp.EndAt = cp.EndAt.UTC()
 	cp.Metadata = cloneMap(ev.Metadata)
@@ -302,6 +412,15 @@ func (m *MemoryStore) ListEvents(_ context.Context, filter EventFilter) ([]Event
 	for _, ev := range m.events {
 		if !filter.IncludeCancelled && ev.Status == EventStatusCancelled {
 			continue
+		}
+		if filter.CalendarID != "" {
+			calID := ev.CalendarID
+			if calID == "" {
+				calID = MainCalendarID
+			}
+			if calID != filter.CalendarID {
+				continue
+			}
 		}
 		if filter.Source != "" && ev.Source != filter.Source {
 			continue

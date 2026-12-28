@@ -47,7 +47,7 @@
       candidates = (data.items || []).map((it: ReviewCandidate) => ({
         selected: true,
         title: it.title || 'Untitled Event',
-        kind: it.kind || (calendarStore.isContributor ? 'class' : undefined),
+        kind: it.kind,
         start_at: it.start_at,
         end_at: it.end_at,
         all_day: Boolean(it.all_day),
@@ -103,9 +103,9 @@
       });
       candidates = [];
       statusMsg =
-        res.target === 'contributor_availability'
-          ? `Added ${res.count} schedule block(s) to your contributor schedule!`
-          : `Added ${res.count} event(s) to Calendar & synced to Google Calendar!`;
+        res.target === 'collaborator_calendar'
+          ? `Added ${res.count} event(s) exclusively to your personal calendar!`
+          : `Added ${res.count} event(s) to Main Shared Calendar & synced to Google Calendar!`;
     } catch (err) {
       errorMsg = err instanceof Error ? err.message : 'Failed to commit events.';
     } finally {
@@ -125,7 +125,11 @@
     <div>
       <h1 style="margin:0;">Screenshot-to-Calendar AI Import</h1>
       <p style="margin:0.25rem 0 0;color:var(--text-muted);">
-        Share any flyer, schedule, or text screenshot from your phone’s Share Sheet — or upload/snap a photo directly.
+        {#if calendarStore.isCollaborator}
+          Upload or snap a photo of your schedule. Extracted events are saved exclusively to your personal calendar.
+        {:else}
+          Share any flyer, schedule, or text screenshot from your phone’s Share Sheet — or upload/snap a photo directly to add to the Main Shared Calendar.
+        {/if}
       </p>
     </div>
   </header>
@@ -164,9 +168,9 @@
         <button type="button" class="mwap-btn mwap-btn-primary" disabled={committing} onclick={commitSelected}>
           {committing
             ? 'Saving…'
-            : calendarStore.isContributor
-              ? 'Save to My Schedule'
-              : 'Add Selected to Calendar'}
+            : calendarStore.isCollaborator
+              ? 'Save to My Calendar'
+              : 'Add Selected to Main Calendar'}
         </button>
       </div>
 
