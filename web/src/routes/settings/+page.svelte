@@ -34,6 +34,24 @@
     last_error?: string;
   }
 
+  interface BookingLinkItem {
+    id: string;
+    slug: string;
+    title: string;
+    duration_minutes: number;
+    buffer_minutes: number;
+    horizon_days: number;
+    requires_approval: boolean;
+    active: boolean;
+  }
+
+  interface ContributorItem {
+    user_id: string;
+    email: string;
+    display_name: string;
+    timezone: string;
+  }
+
   let googleStatus = $state<GoogleStatus | null>(null);
   let googleCalendars = $state<GoogleCalOption[]>([]);
   let selectedCalId = $state('');
@@ -49,6 +67,22 @@
   let newFeedPush = $state(true);
   let icsMsg = $state('');
   let busyFeedId = $state('');
+
+  // Booking links state
+  let bookingLinks = $state<BookingLinkItem[]>([]);
+  let newLinkSlug = $state('');
+  let newLinkTitle = $state('');
+  let newLinkDuration = $state(30);
+  let newLinkBuffer = $state(15);
+  let newLinkHorizon = $state(14);
+  let newLinkApproval = $state(false);
+  let bookingMsg = $state('');
+
+  // Contributors state
+  let contributors = $state<ContributorItem[]>([]);
+  let inviteEmail = $state('');
+  let inviteName = $state('');
+  let inviteMsg = $state('');
 
   async function loadIntegrations() {
     if (!calendarStore.isHousehold) return;
@@ -75,6 +109,71 @@
       icsFeeds = f.feeds || [];
     } catch {
       icsFeeds = [];
+    }
+    try {
+      const b = await apiFetch<{ booking_links: BookingLinkItem[] }>('/api/calendar/booking-links');
+      bookingLinks = b.booking_links || [];
+    } catch {
+      bookingLinks = [];
+    }
+    try {
+      const c = await apiFetch<{ contributors: ContributorItem[] }>('/api/calendar/contributors');
+      contributors = c.contributors || [];
+    } catch {
+      contributors = [];
+    }
+  }
+
+  async function createBookingLink(e: SubmitEvent) {
+    e.preventDefault();
+    if (!newLinkSlug.trim() || !newLinkTitle.trim()) return;
+    bookingMsg = '';
+    try {
+      await apiFetch('/api/calendar/booking-links', {
+        method: 'POST',
+        body: JSON.stringify({
+          slug: newLinkSlug.trim().toLowerCase(),
+          title: newLinkTitle.trim(),
+          duration_minutes: Number(newLinkDuration),
+          buffer_minutes: Number(newLinkBuffer),
+          horizon_days: Number(newLinkHorizon),
+          timezone: calendarStore.timezone,
+          requires_approval: newLinkApproval
+        })
+      });
+      bookingMsg = `Created public booking link /book/${newLinkSlug.trim().toLowerCase()}`;
+      newLinkSlug = '';
+      newLinkTitle = '';
+      await loadIntegrations();
+    } catch (err) {
+      bookingMsg = err instanceof Error ? err.message : 'Failed to create booking link.';
+    }
+  }
+
+  async function deleteBookingLink(id: string) {
+    await apiFetch(`/api/calendar/booking-links/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    await loadIntegrations();
+  }
+
+  async function inviteContributor(e: SubmitEvent) {
+    e.preventDefault();
+    if (!inviteEmail.trim()) return;
+    inviteMsg = '';
+    try {
+      await apiFetch('/api/calendar/contributors/invite', {
+        method: 'POST',
+        body: JSON.stringify({
+          email: inviteEmail.trim(),
+          display_name: inviteName.trim(),
+          timezone: calendarStore.timezone
+        })
+      });
+      inviteMsg = `Invited ${inviteEmail.trim()} as a scoped contributor (Google or Email+Password).`;
+      inviteEmail = '';
+      inviteName = '';
+      await loadIntegrations();
+    } catch (err) {
+      inviteMsg = err instanceof Error ? err.message : 'Failed to invite contributor.';
     }
   }
 
@@ -354,6 +453,88 @@
           </div>
         {/if}
       </div>
+    </section>
+
+    <section id="booking-links" class="mwap-card" style="padding:1.25rem;display:flex;flex-direction:column;gap:0.85rem;">
+      <div>
+        <h2 style="margin:0 0 0.3rem;font-size:1.15rem;">Public Scheduling / Booking Links</h2>
+        <p style="margin:0;color:var(--text-muted);font-size:0.9rem;">
+          Share unauthenticated <code>/book/&lt;slug&gt;</code> links protected by Cloudflare Turnstile. Live availability merges Google Calendar, M365 Busy feeds, and local events.
+        </p>
+      </div>
+      {#if bookingMsg}
+        <p style="margin:0;font-size:0.88rem;color:var(--accent);">{bookingMsg}</p>
+      {/if}
+      <form class="ics-form" onsubmit={createBookingLink}>
+        <input class="mwap-input" required placeholder="Slug (e.g. 30min)" bind:value={newLinkSlug} />
+        <input class="mwap-input" required placeholder="Title (e.g. 30-Min Chat)" bind:value={newLinkTitle} />
+        <select class="mwap-input" bind:value={newLinkDuration}>
+          <option value={15}>15 minutes</option>
+          <option value={30}>30 minutes</option>
+          <option value={45}>45 minutes</option>
+          <option value={60}>60 minutes</option>
+          <option value={90}>90 minutes</option>
+        </select>
+        <input class="mwap-input" type="number" min="0" max="120" placeholder="Buffer mins" bind:value={newLinkBuffer} />
+        <input class="mwap-input" type="number" min="1" max="90" placeholder="Horizon days" bind:value={newLinkHorizon} />
+        <label style="display:inline-flex;align-items:center;gap:0.45rem;font-size:0.88rem;">
+          <input type="checkbox" bind:checked={newLinkApproval} />
+          <span>Require approval</span>
+        </label>
+        <div>
+          <button type="submit" class="mwap-btn mwap-btn-primary">Create Booking Link</button>
+        </div>
+      </form>
+      {#if bookingLinks.length > 0}
+        <div style="display:flex;flex-direction:column;gap:0.5rem;">
+          {#each bookingLinks as bl (bl.id)}
+            <div class="integration-box" style="flex-direction:row;justify-content:space-between;align-items:center;flex-wrap:wrap;">
+              <div>
+                <strong>{bl.title}</strong>
+                <a href="/book/{bl.slug}" style="margin-left:0.5rem;font-size:0.86rem;">/book/{bl.slug}</a>
+                <span class="cal-badge" style="margin-left:0.4rem;">{bl.duration_minutes}m</span>
+              </div>
+              <button type="button" class="mwap-btn" style="color:var(--danger);" onclick={() => deleteBookingLink(bl.id)}>
+                Delete
+              </button>
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </section>
+
+    <section id="contributors" class="mwap-card" style="padding:1.25rem;display:flex;flex-direction:column;gap:0.85rem;">
+      <div>
+        <h2 style="margin:0 0 0.3rem;font-size:1.15rem;">Babysitters &amp; Scoped Contributors</h2>
+        <p style="margin:0;color:var(--text-muted);font-size:0.9rem;">
+          Contributors only see their own schedule &amp; assigned shift requests — zero access to household events, emails, or integrations.
+        </p>
+      </div>
+      {#if inviteMsg}
+        <p style="margin:0;font-size:0.88rem;color:var(--accent);">{inviteMsg}</p>
+      {/if}
+      {#if calendarStore.isAdmin}
+        <form class="ics-form" onsubmit={inviteContributor}>
+          <input class="mwap-input" type="email" required placeholder="Contributor email" bind:value={inviteEmail} />
+          <input class="mwap-input" placeholder="Display name" bind:value={inviteName} />
+          <div>
+            <button type="submit" class="mwap-btn mwap-btn-primary">Invite Contributor</button>
+          </div>
+        </form>
+      {/if}
+      {#if contributors.length === 0}
+        <p style="margin:0;color:var(--text-muted);font-size:0.88rem;">No contributors invited yet.</p>
+      {:else}
+        {#each contributors as c (c.user_id)}
+          <div class="integration-box" style="flex-direction:row;justify-content:space-between;align-items:center;">
+            <div>
+              <strong>{c.display_name}</strong>
+              <span style="margin-left:0.5rem;color:var(--text-muted);font-size:0.86rem;">{c.email}</span>
+            </div>
+            <span class="cal-badge">contributor</span>
+          </div>
+        {/each}
+      {/if}
     </section>
   {/if}
 
