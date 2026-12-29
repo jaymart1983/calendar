@@ -606,6 +606,15 @@ func (s *Service) SyncICSFeed(ctx context.Context, feedID string) (int, error) {
 		return 0, err
 	}
 
+	creatorName := "ICS Feed (" + feed.Name + ")"
+	creatorEmail := ""
+	if feed.CreatedBy != "" {
+		if p, perr := s.store.GetProfileByUserID(ctx, feed.CreatedBy); perr == nil && p != nil {
+			creatorName = profileDisplayName(p)
+			creatorEmail = p.Email
+		}
+	}
+
 	mirrored := 0
 	for _, ev := range parsed {
 		title := feed.Label
@@ -636,6 +645,9 @@ func (s *Service) SyncICSFeed(ctx context.Context, feedID string) (int, error) {
 			ShareVisibility: shareVis,
 			ICSFeedID:       feed.ID,
 			CreatedBy:       feed.CreatedBy,
+			CreatedByUserID: feed.CreatedBy,
+			CreatedByName:   creatorName,
+			CreatedByEmail:  creatorEmail,
 			Status:          EventStatusConfirmed,
 			Metadata: map[string]any{
 				"ics_feed_name": feed.Name,

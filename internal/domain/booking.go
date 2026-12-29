@@ -269,9 +269,10 @@ func (s *Service) handlePublicBookingSlots(w http.ResponseWriter, r *http.Reques
 	// Merge Main Shared Calendar busy events ONLY (local + Google + M365 busy + existing bookings;
 	// never expose event titles and never mix unrelated collaborator personal calendars).
 	events, err := s.store.ListEvents(r.Context(), EventFilter{
-		CalendarID: MainCalendarID,
-		Start:      rangeStart.Add(-24 * time.Hour),
-		End:        rangeEnd.Add(24 * time.Hour),
+		CalendarID:          MainCalendarID,
+		IncludeApprovedMain: true,
+		Start:               rangeStart.Add(-24 * time.Hour),
+		End:                 rangeEnd.Add(24 * time.Hour),
 	})
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "compute_slots_failed"})
@@ -357,9 +358,10 @@ func (s *Service) handlePublicCreateBooking(w http.ResponseWriter, r *http.Reque
 	defer s.bookingMu.Unlock()
 
 	events, err := s.store.ListEvents(r.Context(), EventFilter{
-		CalendarID: MainCalendarID,
-		Start:      startAt.Add(-24 * time.Hour),
-		End:        endAt.Add(24 * time.Hour),
+		CalendarID:          MainCalendarID,
+		IncludeApprovedMain: true,
+		Start:               startAt.Add(-24 * time.Hour),
+		End:                 endAt.Add(24 * time.Hour),
 	})
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "conflict_check_failed"})
@@ -392,6 +394,9 @@ func (s *Service) handlePublicCreateBooking(w http.ResponseWriter, r *http.Reque
 		ShareVisibility: ShareVisibilityInherit,
 		OwnerUserID:     link.OwnerUserID,
 		CreatedBy:       "guest:" + guestEmail,
+		CreatedByUserID: "guest:" + guestEmail,
+		CreatedByName:   guestName,
+		CreatedByEmail:  guestEmail,
 		Status:          status,
 		Metadata: map[string]any{
 			"booking_slug": link.Slug,

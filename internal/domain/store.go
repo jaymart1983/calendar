@@ -34,10 +34,12 @@ type Store interface {
 	DeleteEvent(ctx context.Context, id string) error
 	DeleteEventsByICSFeed(ctx context.Context, feedID string) error
 
-	// Admin Google integration
+	// Admin Google integration (supports multiple connected Google accounts)
 	UpsertGoogleIntegration(ctx context.Context, g *GoogleIntegration) (*GoogleIntegration, error)
+	GetGoogleIntegration(ctx context.Context, id string) (*GoogleIntegration, error)
+	ListGoogleIntegrations(ctx context.Context) ([]GoogleIntegration, error)
 	GetActiveGoogleIntegration(ctx context.Context) (*GoogleIntegration, error)
-	DeleteGoogleIntegration(ctx context.Context, userID string) error
+	DeleteGoogleIntegration(ctx context.Context, idOrUserID string) error
 
 	// AI Triage Inbox
 	UpsertTriageItem(ctx context.Context, item *TriageItem) (*TriageItem, error)
@@ -338,6 +340,12 @@ func (m *MemoryStore) CreateEvent(_ context.Context, ev *Event) (*Event, error) 
 	if cp.Timezone == "" {
 		cp.Timezone = "America/Chicago"
 	}
+	if cp.CreatedByUserID == "" && cp.CreatedBy != "" {
+		cp.CreatedByUserID = cp.CreatedBy
+	}
+	if cp.CreatedBy == "" && cp.CreatedByUserID != "" {
+		cp.CreatedBy = cp.CreatedByUserID
+	}
 	cp.StartAt = cp.StartAt.UTC()
 	cp.EndAt = cp.EndAt.UTC()
 	cp.Metadata = cloneMap(ev.Metadata)
@@ -369,6 +377,19 @@ func (m *MemoryStore) UpdateEvent(_ context.Context, ev *Event) (*Event, error) 
 			cp.ShareVisibility = ShareVisibilityInherit
 		}
 	}
+	// Preserve original creator provenance if caller didn't populate it.
+	if cp.CreatedBy == "" {
+		cp.CreatedBy = existing.CreatedBy
+	}
+	if cp.CreatedByUserID == "" {
+		cp.CreatedByUserID = existing.CreatedByUserID
+	}
+	if cp.CreatedByName == "" {
+		cp.CreatedByName = existing.CreatedByName
+	}
+	if cp.CreatedByEmail == "" {
+		cp.CreatedByEmail = existing.CreatedByEmail
+	}
 	cp.StartAt = cp.StartAt.UTC()
 	cp.EndAt = cp.EndAt.UTC()
 	cp.Metadata = cloneMap(ev.Metadata)
@@ -396,7 +417,9 @@ func (m *MemoryStore) GetEventByExternalID(_ context.Context, calendarID, extern
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	for _, ev := range m.events {
-		if ev.ExternalID != "" && ev.ExternalID == externalID && (calendarID == "" || ev.ExternalCalendarID == calendarID) {
+		matchExt := ev.ExternalID != "" && ev.ExternalID == externalID
+		matchMainG := ev.MainGoogleEventID != "" && ev.MainGoogleEventID == externalID
+		if (matchExt || matchMainG) && (calendarID == "" || ev.ExternalCalendarID == calendarID) {
 			cp := *ev
 			cp.Metadata = cloneMap(ev.Metadata)
 			return &cp, nil
@@ -418,7 +441,11 @@ func (m *MemoryStore) ListEvents(_ context.Context, filter EventFilter) ([]Event
 			if calID == "" {
 				calID = MainCalendarID
 			}
-			if calID != filter.CalendarID {
+			matched := calID == filter.CalendarID
+			if !matched && filter.IncludeApprovedMain && filter.CalendarID == MainCalendarID && ev.ApprovedForMain {
+				matched = true
+			}
+			if !matched {
 				continue
 			}
 		}
@@ -471,45 +498,124 @@ func (m *MemoryStore) UpsertGoogleIntegration(_ context.Context, g *GoogleIntegr
 	defer m.mu.Unlock()
 	now := time.Now().UTC()
 	cp := *g
-	if existing, ok := m.google[g.UserID]; ok {
+	cp.GoogleEmail = strings.ToLower(strings.TrimSpace(cp.GoogleEmail))
+
+	var existing *GoogleIntegration
+	if cp.ID != "" {
+		existing = m.google[cp.ID]
+	}
+	if existing == nil && cp.GoogleEmail != "" {
+		for _, cur := range m.google {
+			if strings.EqualFold(cur.GoogleEmail, cp.GoogleEmail) {
+				existing = cur
+				break
+			}
+		}
+	}
+	if existing == nil && cp.GoogleEmail == "" && cp.UserID != "" {
+		for _, cur := range m.google {
+			if cur.UserID == cp.UserID {
+				existing = cur
+				break
+			}
+		}
+	}
+
+	if existing != nil {
 		cp.ID = existing.ID
 		cp.CreatedAt = existing.CreatedAt
+		if cp.EncryptedRefreshToken == "" {
+			cp.EncryptedRefreshToken = existing.EncryptedRefreshToken
+		}
 	} else {
 		if cp.ID == "" {
 			cp.ID = newID("gint")
 		}
 		cp.CreatedAt = now
 	}
+	// Keep legacy GmailEnabled mirrored with ScrapeGmail.
+	if cp.GmailEnabled != cp.ScrapeGmail {
+		if !cp.ScrapeGmail && cp.GmailEnabled && existing == nil {
+			cp.ScrapeGmail = true
+		} else {
+			cp.GmailEnabled = cp.ScrapeGmail
+		}
+	}
 	cp.UpdatedAt = now
-	m.google[cp.UserID] = &cp
+	m.google[cp.ID] = &cp
 	out := cp
 	return &out, nil
+}
+
+func (m *MemoryStore) GetGoogleIntegration(_ context.Context, id string) (*GoogleIntegration, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if g, ok := m.google[id]; ok {
+		cp := *g
+		return &cp, nil
+	}
+	return nil, ErrNotFound
+}
+
+func (m *MemoryStore) ListGoogleIntegrations(_ context.Context) ([]GoogleIntegration, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]GoogleIntegration, 0, len(m.google))
+	for _, g := range m.google {
+		out = append(out, *g)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].SyncCalendar != out[j].SyncCalendar {
+			return out[i].SyncCalendar
+		}
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].GoogleEmail < out[j].GoogleEmail
+	})
+	return out, nil
 }
 
 func (m *MemoryStore) GetActiveGoogleIntegration(_ context.Context) (*GoogleIntegration, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	var bestSync *GoogleIntegration
 	var latest *GoogleIntegration
 	for _, g := range m.google {
+		if g.SyncCalendar && (bestSync == nil || g.UpdatedAt.After(bestSync.UpdatedAt)) {
+			bestSync = g
+		}
 		if latest == nil || g.UpdatedAt.After(latest.UpdatedAt) {
 			latest = g
 		}
 	}
-	if latest == nil {
+	chosen := bestSync
+	if chosen == nil {
+		chosen = latest
+	}
+	if chosen == nil {
 		return nil, ErrNotFound
 	}
-	cp := *latest
+	cp := *chosen
 	return &cp, nil
 }
 
-func (m *MemoryStore) DeleteGoogleIntegration(_ context.Context, userID string) error {
+func (m *MemoryStore) DeleteGoogleIntegration(_ context.Context, idOrUserID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if userID == "" {
+	if idOrUserID == "" {
 		clear(m.google)
 		return nil
 	}
-	delete(m.google, userID)
+	if _, ok := m.google[idOrUserID]; ok {
+		delete(m.google, idOrUserID)
+		return nil
+	}
+	for id, g := range m.google {
+		if g.UserID == idOrUserID || strings.EqualFold(g.GoogleEmail, idOrUserID) {
+			delete(m.google, id)
+		}
+	}
 	return nil
 }
 

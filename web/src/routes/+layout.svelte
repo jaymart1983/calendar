@@ -13,18 +13,17 @@
     if (calendarStore.isCollaborator) {
       return [
         { href: '/', label: 'Calendar' },
-        { href: '/import', label: 'AI Import' },
+        { href: '/import', label: 'Import' },
         { href: '/settings', label: 'Settings' }
       ];
     }
     return [
       { href: '/', label: 'Calendar' },
       {
-        href: '/auto-detection',
-        label: 'Auto Detection',
+        href: '/import',
+        label: 'Import',
         badge: calendarStore.calMe?.pending_triage || undefined
       },
-      { href: '/import', label: 'Import' },
       { href: '/assistant', label: 'Assistant' },
       { href: '/settings', label: 'Settings' }
     ];

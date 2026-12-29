@@ -100,18 +100,21 @@ func SanitizeEventForCollaborator(ev Event, viewerAccess string) (Event, bool) {
 	}
 
 	out := Event{
-		ID:               ev.ID,
-		OccurrenceID:     ev.OccurrenceID,
-		CalendarID:       ev.CalendarID,
-		StartAt:          ev.StartAt,
-		EndAt:            ev.EndAt,
-		AllDay:           ev.AllDay,
-		Timezone:         ev.Timezone,
-		Source:           ev.Source,
-		Status:           ev.Status,
-		ReadOnly:         true,
-		HasConflict:      ev.HasConflict,
-		ShareVisibility:  ev.ShareVisibility,
+		ID:                 ev.ID,
+		OccurrenceID:       ev.OccurrenceID,
+		CalendarID:         ev.CalendarID,
+		SourceCalendarName: ev.SourceCalendarName,
+		OnMainCalendar:     ev.CalendarID == MainCalendarID || ev.CalendarID == "" || ev.ApprovedForMain,
+		ApprovedForMain:    ev.ApprovedForMain,
+		StartAt:            ev.StartAt,
+		EndAt:              ev.EndAt,
+		AllDay:             ev.AllDay,
+		Timezone:           ev.Timezone,
+		Source:             ev.Source,
+		Status:             ev.Status,
+		ReadOnly:           true,
+		HasConflict:        ev.HasConflict,
+		ShareVisibility:    ev.ShareVisibility,
 	}
 	if out.CalendarID == "" {
 		out.CalendarID = MainCalendarID
@@ -119,26 +122,33 @@ func SanitizeEventForCollaborator(ev Event, viewerAccess string) (Event, bool) {
 
 	switch effRank {
 	case 1:
-		// Free/Busy ONLY: strip title, description, location, attendees, and metadata server-side.
+		// Free/Busy ONLY: strip title, description, location, creator identity, attendees, and metadata server-side.
 		out.Title = "Busy"
 		out.Description = ""
 		out.Location = ""
+		out.CreatedByName = ""
+		out.CreatedByEmail = ""
+		out.ApprovedByName = ""
 		out.Metadata = nil
 		out.Redacted = true
 		out.EffectiveVisibility = AccessAvailabilityOnly
 	case 2:
-		// Titles Only: expose title + timing, strip descriptions/locations/notes/attendees/metadata.
+		// Titles Only: expose title + timing + provenance name, strip descriptions/locations/notes/attendees/metadata.
 		out.Title = ev.Title
 		out.Description = ""
 		out.Location = ""
+		out.CreatedByName = ev.CreatedByName
+		out.ApprovedByName = ev.ApprovedByName
 		out.Metadata = nil
 		out.Redacted = true
 		out.EffectiveVisibility = AccessTitlesOnly
 	default:
-		// Full Details: expose title, description, location (still strip internal sync/email metadata).
+		// Full Details: expose title, description, location, and provenance (still strip internal sync/email metadata).
 		out.Title = ev.Title
 		out.Description = ev.Description
 		out.Location = ev.Location
+		out.CreatedByName = ev.CreatedByName
+		out.ApprovedByName = ev.ApprovedByName
 		out.Metadata = nil
 		out.Redacted = false
 		out.EffectiveVisibility = AccessFullDetails
