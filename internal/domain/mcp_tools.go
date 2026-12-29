@@ -119,7 +119,7 @@ func (s *Service) registerMCPTools(mcpSrv *mcp.Server) {
 			if tz == "" {
 				tz = prof.Timezone
 			}
-			events, err := s.store.ListEvents(ctx, EventFilter{CalendarID: MainCalendarID, IncludeApprovedMain: true, Start: start.Add(-24 * time.Hour), End: end.Add(24 * time.Hour)})
+			events, err := s.listBookingBlockingEvents(ctx, start.Add(-24*time.Hour), end.Add(24*time.Hour))
 			if err != nil {
 				return nil, err
 			}

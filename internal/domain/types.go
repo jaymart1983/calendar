@@ -58,15 +58,32 @@ const (
 	ShiftStatusCancelled = "cancelled"
 )
 
-// Calendar represents a first-class calendar (either Main Shared Calendar or a collaborator's personal calendar).
+const (
+	CalendarTypeSyncMain     = "sync_main"
+	CalendarTypeUserPersonal = "user_personal"
+	CalendarTypeImportFeed   = "import_feed"
+
+	SyncModeBidirectional = "bidirectional_sync"
+	SyncModeOneWayImport  = "one_way_import"
+)
+
+// Calendar represents a first-class calendar (either Main Shared Calendar or a managed user/collaborator's personal calendar).
 type Calendar struct {
-	ID          string    `json:"id"`
-	Name        string    `json:"name"`
-	Kind        string    `json:"kind"` // main | collaborator
-	OwnerUserID string    `json:"owner_user_id,omitempty"`
-	Color       string    `json:"color"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	ID                       string    `json:"id"`
+	Name                     string    `json:"name"`
+	Kind                     string    `json:"kind"` // main | collaborator
+	OwnerUserID              string    `json:"owner_user_id,omitempty"`
+	OwnerProfileID           string    `json:"owner_profile_id,omitempty"`
+	CalendarKind             string    `json:"calendar_kind"` // sync_main | user_personal | import_feed
+	SyncMode                 string    `json:"sync_mode"`     // bidirectional_sync | one_way_import
+	GoogleMirrorCalendarID   string    `json:"google_mirror_calendar_id,omitempty"`
+	GoogleMirrorCalendarName string    `json:"google_mirror_calendar_name,omitempty"`
+	MirrorToGoogle           bool      `json:"mirror_to_google"`
+	BlocksBooking            bool      `json:"blocks_booking"`
+	PrivacyMode              string    `json:"privacy_mode"` // full_title | busy_only
+	Color                    string    `json:"color"`
+	CreatedAt                time.Time `json:"created_at"`
+	UpdatedAt                time.Time `json:"updated_at"`
 
 	// Computed presentation fields for the requesting viewer
 	Writable    bool   `json:"writable,omitempty"`
@@ -74,11 +91,13 @@ type Calendar struct {
 }
 
 // Profile represents a Calendar domain user profile with strict role separation.
+// Managed user profiles may have an empty Email initially and link an email later.
 type Profile struct {
 	UserID             string    `json:"user_id"`
 	Email              string    `json:"email"`
+	Phone              string    `json:"phone,omitempty"`
 	DisplayName        string    `json:"display_name"`
-	DomainRole         string    `json:"domain_role"` // admin | member | contributor
+	DomainRole         string    `json:"domain_role"`          // admin | member | contributor
 	MainCalendarAccess string    `json:"main_calendar_access"` // none | availability_only | titles_only | full_details
 	Timezone           string    `json:"timezone"`
 	Color              string    `json:"color"`
@@ -131,9 +150,11 @@ type Event struct {
 	ApprovedForMain    bool           `json:"approved_for_main"`
 	ApprovedByUserID   string         `json:"approved_by_user_id,omitempty"`
 	ApprovedByName     string         `json:"approved_by_name,omitempty"`
-	ApprovedAt         *time.Time     `json:"approved_at,omitempty"`
-	MainGoogleEventID  string         `json:"main_google_event_id,omitempty"`
-	Status             string         `json:"status"`
+	ApprovedAt             *time.Time     `json:"approved_at,omitempty"`
+	MainGoogleEventID      string         `json:"main_google_event_id,omitempty"`
+	GoogleMirrorEventID    string         `json:"google_mirror_event_id,omitempty"`
+	GoogleMirrorCalendarID string         `json:"google_mirror_calendar_id,omitempty"`
+	Status                 string         `json:"status"`
 	Metadata           map[string]any `json:"metadata,omitempty"`
 	CreatedAt          time.Time      `json:"created_at"`
 	UpdatedAt          time.Time      `json:"updated_at"`
@@ -177,6 +198,8 @@ type GoogleIntegration struct {
 	SelectedCalendarID    string     `json:"selected_calendar_id"`
 	SelectedCalendarName  string     `json:"selected_calendar_name"`
 	SyncToken             string     `json:"-"`
+	SyncMode              string     `json:"sync_mode"` // bidirectional_sync | one_way_import
+	TargetCalendarID      string     `json:"target_calendar_id,omitempty"`
 	SyncCalendar          bool       `json:"sync_calendar"`
 	ScrapeGmail           bool       `json:"scrape_gmail"`
 	GmailEnabled          bool       `json:"gmail_enabled"`
@@ -211,21 +234,26 @@ type TriageItem struct {
 	UpdatedAt       time.Time `json:"updated_at"`
 }
 
-// ICSFeed represents an M365 or external published ICS feed configuration.
+// ICSFeed represents an M365 or external published ICS feed configuration (strict one-way import).
 type ICSFeed struct {
-	ID            string     `json:"id"`
-	Name          string     `json:"name"`
-	Label         string     `json:"label"`
-	EncryptedURL  string     `json:"-"`
-	PrivacyMode   string     `json:"privacy_mode"` // busy_only | full_title
-	PushToGoogle  bool       `json:"push_to_google"`
-	Enabled       bool       `json:"enabled"`
-	LastFetchedAt *time.Time `json:"last_fetched_at,omitempty"`
-	LastETag      string     `json:"-"`
-	LastError     string     `json:"last_error,omitempty"`
-	CreatedBy     string     `json:"created_by,omitempty"`
-	CreatedAt     time.Time  `json:"created_at"`
-	UpdatedAt     time.Time  `json:"updated_at"`
+	ID               string     `json:"id"`
+	Name             string     `json:"name"`
+	Label            string     `json:"label"`
+	EncryptedURL     string     `json:"-"`
+	OwnerProfileID   string     `json:"owner_profile_id,omitempty"`
+	TargetCalendarID string     `json:"target_calendar_id"`
+	SyncMode         string     `json:"sync_mode"` // one_way_import
+	PrivacyMode      string     `json:"privacy_mode"` // busy_only | full_title
+	PushToGoogle     bool       `json:"push_to_google"`
+	MirrorToGoogle   bool       `json:"mirror_to_google"`
+	BlocksBooking    bool       `json:"blocks_booking"`
+	Enabled          bool       `json:"enabled"`
+	LastFetchedAt    *time.Time `json:"last_fetched_at,omitempty"`
+	LastETag         string     `json:"-"`
+	LastError        string     `json:"last_error,omitempty"`
+	CreatedBy        string     `json:"created_by,omitempty"`
+	CreatedAt        time.Time  `json:"created_at"`
+	UpdatedAt        time.Time  `json:"updated_at"`
 }
 
 // DayWindow defines open booking hours for a weekday ("09:00"-"17:00").

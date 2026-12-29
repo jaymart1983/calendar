@@ -375,13 +375,18 @@ func (s *Service) handleListICSFeeds(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) handleCreateICSFeed(w http.ResponseWriter, r *http.Request) {
 	prof, _ := profileFromContext(r.Context())
+	_, acting := realAdminFromContext(r.Context())
 	var req struct {
-		Name         string `json:"name"`
-		Label        string `json:"label"`
-		URL          string `json:"url"`
-		PrivacyMode  string `json:"privacy_mode"`
-		PushToGoogle *bool  `json:"push_to_google"`
-		Enabled      *bool  `json:"enabled"`
+		Name             string `json:"name"`
+		Label            string `json:"label"`
+		URL              string `json:"url"`
+		OwnerProfileID   string `json:"owner_profile_id"`
+		TargetCalendarID string `json:"target_calendar_id"`
+		PrivacyMode      string `json:"privacy_mode"`
+		PushToGoogle     *bool  `json:"push_to_google"`
+		MirrorToGoogle   *bool  `json:"mirror_to_google"`
+		BlocksBooking    *bool  `json:"blocks_booking"`
+		Enabled          *bool  `json:"enabled"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
@@ -410,22 +415,52 @@ func (s *Service) handleCreateICSFeed(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "encrypt_url_failed"})
 		return
 	}
-	pushToGoogle := true
-	if req.PushToGoogle != nil {
-		pushToGoogle = *req.PushToGoogle
+	ownerProfID := strings.TrimSpace(req.OwnerProfileID)
+	targetCalID := strings.TrimSpace(req.TargetCalendarID)
+	if acting && ownerProfID == "" && targetCalID == "" {
+		ownerProfID = prof.UserID
+		if cal, cerr := s.ensureCollaboratorCalendar(r.Context(), prof); cerr == nil && cal != nil {
+			targetCalID = cal.ID
+		}
+	}
+	if ownerProfID != "" && targetCalID == "" {
+		if targetProf, perr := s.store.GetProfileByUserID(r.Context(), ownerProfID); perr == nil && targetProf != nil {
+			if cal, cerr := s.ensureCollaboratorCalendar(r.Context(), targetProf); cerr == nil && cal != nil {
+				targetCalID = cal.ID
+			}
+		}
+	}
+	if targetCalID == "" {
+		targetCalID = MainCalendarID
+	}
+
+	mirrorToGoogle := true
+	if req.MirrorToGoogle != nil {
+		mirrorToGoogle = *req.MirrorToGoogle
+	} else if req.PushToGoogle != nil {
+		mirrorToGoogle = *req.PushToGoogle
+	}
+	blocksBooking := true
+	if req.BlocksBooking != nil {
+		blocksBooking = *req.BlocksBooking
 	}
 	enabled := true
 	if req.Enabled != nil {
 		enabled = *req.Enabled
 	}
 	created, err := s.store.CreateICSFeed(r.Context(), &ICSFeed{
-		Name:         name,
-		Label:        label,
-		EncryptedURL: encURL,
-		PrivacyMode:  privacyMode,
-		PushToGoogle: pushToGoogle,
-		Enabled:      enabled,
-		CreatedBy:    prof.UserID,
+		Name:             name,
+		Label:            label,
+		EncryptedURL:     encURL,
+		OwnerProfileID:   ownerProfID,
+		TargetCalendarID: targetCalID,
+		SyncMode:         SyncModeOneWayImport,
+		PrivacyMode:      privacyMode,
+		PushToGoogle:     mirrorToGoogle,
+		MirrorToGoogle:   mirrorToGoogle,
+		BlocksBooking:    blocksBooking,
+		Enabled:          enabled,
+		CreatedBy:        prof.UserID,
 	})
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "create_ics_feed_failed"})
@@ -446,12 +481,16 @@ func (s *Service) handleUpdateICSFeed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Name         *string `json:"name"`
-		Label        *string `json:"label"`
-		URL          *string `json:"url"`
-		PrivacyMode  *string `json:"privacy_mode"`
-		PushToGoogle *bool   `json:"push_to_google"`
-		Enabled      *bool   `json:"enabled"`
+		Name             *string `json:"name"`
+		Label            *string `json:"label"`
+		URL              *string `json:"url"`
+		OwnerProfileID   *string `json:"owner_profile_id"`
+		TargetCalendarID *string `json:"target_calendar_id"`
+		PrivacyMode      *string `json:"privacy_mode"`
+		PushToGoogle     *bool   `json:"push_to_google"`
+		MirrorToGoogle   *bool   `json:"mirror_to_google"`
+		BlocksBooking    *bool   `json:"blocks_booking"`
+		Enabled          *bool   `json:"enabled"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
@@ -462,6 +501,12 @@ func (s *Service) handleUpdateICSFeed(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Label != nil && strings.TrimSpace(*req.Label) != "" {
 		existing.Label = strings.TrimSpace(*req.Label)
+	}
+	if req.OwnerProfileID != nil {
+		existing.OwnerProfileID = strings.TrimSpace(*req.OwnerProfileID)
+	}
+	if req.TargetCalendarID != nil && strings.TrimSpace(*req.TargetCalendarID) != "" {
+		existing.TargetCalendarID = strings.TrimSpace(*req.TargetCalendarID)
 	}
 	if req.PrivacyMode != nil {
 		pm := strings.TrimSpace(*req.PrivacyMode)
@@ -484,8 +529,15 @@ func (s *Service) handleUpdateICSFeed(w http.ResponseWriter, r *http.Request) {
 		existing.EncryptedURL = enc
 		existing.LastETag = ""
 	}
-	if req.PushToGoogle != nil {
+	if req.MirrorToGoogle != nil {
+		existing.MirrorToGoogle = *req.MirrorToGoogle
+		existing.PushToGoogle = *req.MirrorToGoogle
+	} else if req.PushToGoogle != nil {
 		existing.PushToGoogle = *req.PushToGoogle
+		existing.MirrorToGoogle = *req.PushToGoogle
+	}
+	if req.BlocksBooking != nil {
+		existing.BlocksBooking = *req.BlocksBooking
 	}
 	if req.Enabled != nil {
 		existing.Enabled = *req.Enabled
@@ -504,6 +556,9 @@ func (s *Service) handleDeleteICSFeed(w http.ResponseWriter, r *http.Request) {
 	for i := range oldEvents {
 		if s.deleteEventHook != nil && oldEvents[i].ExternalID != "" && oldEvents[i].ExternalCalendarID != "" {
 			_ = s.deleteEventHook(r.Context(), &oldEvents[i])
+		}
+		if s.deleteMirrorHook != nil && oldEvents[i].GoogleMirrorEventID != "" {
+			_ = s.deleteMirrorHook(r.Context(), &oldEvents[i])
 		}
 	}
 	_ = s.store.DeleteEventsByICSFeed(r.Context(), id)
@@ -595,15 +650,31 @@ func (s *Service) SyncICSFeed(ctx context.Context, feedID string) (int, error) {
 	windowEnd := now.AddDate(0, 0, 90).Truncate(24 * time.Hour)
 	parsed := ParseICS(string(rawBytes), windowStart, windowEnd)
 
-	// Remove previous mirrored blocks for this feed (and clean up stale Google Calendar copies).
+	// Remove previous mirrored blocks for this feed (and clean up stale Google Calendar & sub-calendar copies).
 	prev, _ := s.store.ListEvents(ctx, EventFilter{ICSFeedID: feed.ID, IncludeCancelled: true})
 	for i := range prev {
 		if s.deleteEventHook != nil && prev[i].ExternalID != "" && prev[i].ExternalCalendarID != "" {
 			_ = s.deleteEventHook(ctx, &prev[i])
 		}
+		if s.deleteMirrorHook != nil && prev[i].GoogleMirrorEventID != "" {
+			_ = s.deleteMirrorHook(ctx, &prev[i])
+		}
 	}
 	if err := s.store.DeleteEventsByICSFeed(ctx, feed.ID); err != nil {
 		return 0, err
+	}
+
+	targetCalID := strings.TrimSpace(feed.TargetCalendarID)
+	if targetCalID == "" {
+		targetCalID = MainCalendarID
+	}
+	var targetCal *Calendar
+	if targetCalID != MainCalendarID {
+		targetCal, _ = s.store.GetCalendar(ctx, targetCalID)
+	}
+	ownerUID := feed.OwnerProfileID
+	if ownerUID == "" && targetCal != nil {
+		ownerUID = targetCal.OwnerUserID
 	}
 
 	creatorName := "ICS Feed (" + feed.Name + ")"
@@ -632,7 +703,7 @@ func (s *Service) SyncICSFeed(ctx context.Context, feedID string) (int, error) {
 			shareVis = ShareVisibilityInherit
 		}
 		created, err := s.store.CreateEvent(ctx, &Event{
-			CalendarID:      MainCalendarID,
+			CalendarID:      targetCalID,
 			Title:           title,
 			Description:     desc,
 			Location:        loc,
@@ -644,6 +715,7 @@ func (s *Service) SyncICSFeed(ctx context.Context, feedID string) (int, error) {
 			Visibility:      vis,
 			ShareVisibility: shareVis,
 			ICSFeedID:       feed.ID,
+			OwnerUserID:     ownerUID,
 			CreatedBy:       feed.CreatedBy,
 			CreatedByUserID: feed.CreatedBy,
 			CreatedByName:   creatorName,
@@ -658,15 +730,22 @@ func (s *Service) SyncICSFeed(ctx context.Context, feedID string) (int, error) {
 		if err != nil {
 			continue
 		}
-		if feed.PushToGoogle && s.pushEventHook != nil {
-			// Push busy-only block to shared Google Calendar.
-			pushCopy := *created
-			if feed.PrivacyMode == PrivacyModeBusyOnly {
-				pushCopy.Title = feed.Label
-				pushCopy.Description = ""
-				pushCopy.Location = ""
+		shouldMirror := feed.MirrorToGoogle || feed.PushToGoogle
+		if shouldMirror {
+			if targetCalID != MainCalendarID && targetCal != nil && targetCal.MirrorToGoogle && s.pushMirrorHook != nil {
+				// Mirror strictly into THAT user's dedicated secondary Google sub-calendar!
+				mirrorCal := *targetCal
+				mirrorCal.PrivacyMode = feed.PrivacyMode
+				_ = s.pushMirrorHook(ctx, created, &mirrorCal)
+			} else if targetCalID == MainCalendarID && s.pushEventHook != nil {
+				pushCopy := *created
+				if feed.PrivacyMode == PrivacyModeBusyOnly {
+					pushCopy.Title = feed.Label
+					pushCopy.Description = ""
+					pushCopy.Location = ""
+				}
+				_ = s.pushEventHook(ctx, &pushCopy)
 			}
-			_ = s.pushEventHook(ctx, &pushCopy)
 		}
 		mirrored++
 	}

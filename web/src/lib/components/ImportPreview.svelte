@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { apiFetch } from '@mwap/ui';
   import {
     calendarStore,
+    calFetch,
     formatDateHeading,
     formatTimeShort,
     type CalendarEvent
@@ -100,7 +100,8 @@
       start: start.toISOString(),
       end: end.toISOString()
     });
-    apiFetch<{ events: CalendarEvent[] }>(`/api/calendar/events?${params.toString()}`)
+    void calendarStore.actAsUserId;
+    calFetch<{ events: CalendarEvent[] }>(`/api/calendar/events?${params.toString()}`)
       .then((res) => {
         if (!cancelled) existingEvents = res.events || [];
       })

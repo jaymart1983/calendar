@@ -266,14 +266,9 @@ func (s *Service) handlePublicBookingSlots(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	// Merge Main Shared Calendar busy events ONLY (local + Google + M365 busy + existing bookings;
-	// never expose event titles and never mix unrelated collaborator personal calendars).
-	events, err := s.store.ListEvents(r.Context(), EventFilter{
-		CalendarID:          MainCalendarID,
-		IncludeApprovedMain: true,
-		Start:               rangeStart.Add(-24 * time.Hour),
-		End:                 rangeEnd.Add(24 * time.Hour),
-	})
+	// Merge Main Shared Calendar + approved collaborator events + blocking Import Calendar events
+	// (never expose event titles).
+	events, err := s.listBookingBlockingEvents(r.Context(), rangeStart.Add(-24*time.Hour), rangeEnd.Add(24*time.Hour))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "compute_slots_failed"})
 		return
@@ -357,12 +352,7 @@ func (s *Service) handlePublicCreateBooking(w http.ResponseWriter, r *http.Reque
 	s.bookingMu.Lock()
 	defer s.bookingMu.Unlock()
 
-	events, err := s.store.ListEvents(r.Context(), EventFilter{
-		CalendarID:          MainCalendarID,
-		IncludeApprovedMain: true,
-		Start:               startAt.Add(-24 * time.Hour),
-		End:                 endAt.Add(24 * time.Hour),
-	})
+	events, err := s.listBookingBlockingEvents(r.Context(), startAt.Add(-24*time.Hour), endAt.Add(24*time.Hour))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "conflict_check_failed"})
 		return

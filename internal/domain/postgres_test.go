@@ -40,15 +40,44 @@ func TestPostgresStoreRoundTrip(t *testing.T) {
 		t.Fatalf("get profile: %+v err=%v", gotProf, err)
 	}
 
-	// Collaborator calendar upsert & event round-trip (migration 0008)
-	collabCal, err := st.UpsertCalendar(ctx, &Calendar{
-		ID:          "cal_pg_collab_1",
-		Name:        "Alex's Calendar",
-		Kind:        CalendarKindCollaborator,
-		OwnerUserID: "pg_collab_1",
-		Color:       "#9333ea",
+	// Managed user profile with NO email initially, then link email + phone later (migration 0010)
+	noEmailProf, err := st.UpsertProfile(ctx, &Profile{
+		UserID:             "pg_managed_no_email_1",
+		Email:              "",
+		Phone:              "+15550199",
+		DisplayName:        "Managed Kid",
+		DomainRole:         RoleContributor,
+		MainCalendarAccess: AccessAvailabilityOnly,
+		Timezone:           "America/Chicago",
+		Color:              "#16a34a",
+		Active:             true,
 	})
-	if err != nil || collabCal.Kind != CalendarKindCollaborator {
+	if err != nil || noEmailProf.Email != "" || noEmailProf.Phone != "+15550199" {
+		t.Fatalf("create no-email managed profile: %+v err=%v", noEmailProf, err)
+	}
+	noEmailProf.Email = "managed-kid@example.com"
+	linkedProf, err := st.UpsertProfile(ctx, noEmailProf)
+	if err != nil || linkedProf.Email != "managed-kid@example.com" {
+		t.Fatalf("link email on managed profile: %+v err=%v", linkedProf, err)
+	}
+
+	// Collaborator calendar upsert with Google sub-calendar mirror metadata & event round-trip (migrations 0008-0010)
+	collabCal, err := st.UpsertCalendar(ctx, &Calendar{
+		ID:                       "cal_pg_collab_1",
+		Name:                     "Alex's Calendar",
+		Kind:                     CalendarKindCollaborator,
+		OwnerUserID:              "pg_collab_1",
+		OwnerProfileID:           "pg_collab_1",
+		CalendarKind:             CalendarTypeUserPersonal,
+		SyncMode:                 SyncModeOneWayImport,
+		GoogleMirrorCalendarID:   "pg_subcal_1@group.calendar.google.com",
+		GoogleMirrorCalendarName: "Alex (Calendar)",
+		MirrorToGoogle:           true,
+		BlocksBooking:            true,
+		PrivacyMode:              PrivacyModeBusyOnly,
+		Color:                    "#9333ea",
+	})
+	if err != nil || collabCal.Kind != CalendarKindCollaborator || collabCal.GoogleMirrorCalendarID != "pg_subcal_1@group.calendar.google.com" {
 		t.Fatalf("upsert collaborator calendar: %+v err=%v", collabCal, err)
 	}
 
@@ -105,8 +134,10 @@ func TestPostgresStoreRoundTrip(t *testing.T) {
 	collabEv.ApprovedAt = &approvedAt
 	collabEv.MainGoogleEventID = "gcal_pg_approved_1"
 	collabEv.ExternalCalendarID = "shared@example.com"
+	collabEv.GoogleMirrorEventID = "gcal_pg_mirror_1"
+	collabEv.GoogleMirrorCalendarID = "pg_subcal_1@group.calendar.google.com"
 	updatedCollab, err := st.UpdateEvent(ctx, collabEv)
-	if err != nil || !updatedCollab.ApprovedForMain || updatedCollab.MainGoogleEventID != "gcal_pg_approved_1" {
+	if err != nil || !updatedCollab.ApprovedForMain || updatedCollab.MainGoogleEventID != "gcal_pg_approved_1" || updatedCollab.GoogleMirrorEventID != "gcal_pg_mirror_1" {
 		t.Fatalf("update approved collab event: %+v err=%v", updatedCollab, err)
 	}
 	byMainG, err := st.GetEventByExternalID(ctx, "shared@example.com", "gcal_pg_approved_1")

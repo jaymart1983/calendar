@@ -1,8 +1,9 @@
 <script lang="ts">
-  import { apiFetch, Dialog } from '@mwap/ui';
+  import { Dialog } from '@mwap/ui';
   import {
     ACCESS_LABELS,
     calendarStore,
+    calFetch,
     formatDateHeading,
     formatTimeShort,
     SHARE_VISIBILITY_LABELS,
@@ -112,8 +113,8 @@
       if (sourceFilter) params.set('source', sourceFilter);
 
       const [calRes, evRes] = await Promise.all([
-        apiFetch<{ calendars: CalendarInfo[] }>('/api/calendar/calendars'),
-        apiFetch<{ events: CalendarEvent[] }>(`/api/calendar/events?${params.toString()}`)
+        calFetch<{ calendars: CalendarInfo[] }>('/api/calendar/calendars'),
+        calFetch<{ events: CalendarEvent[] }>(`/api/calendar/events?${params.toString()}`)
       ]);
       calendars = calRes.calendars || [];
       const nextEnabled = { ...enabledCalIds };
@@ -136,6 +137,7 @@
     void anchor;
     void sourceFilter;
     void calendarStore.authenticated;
+    void calendarStore.actAsUserId;
     void loadCalendarsAndEvents();
   });
 
@@ -205,7 +207,7 @@
     approvingMain = true;
     errorMsg = '';
     try {
-      const res = await apiFetch<{ event: CalendarEvent }>(
+      const res = await calFetch<{ event: CalendarEvent }>(
         `/api/calendar/events/${encodeURIComponent(ev.id)}/approve-main`,
         {
           method: 'POST',
@@ -247,12 +249,12 @@
         payload.share_visibility = formShareVis;
       }
       if (editingId) {
-        await apiFetch(`/api/calendar/events/${encodeURIComponent(editingId)}`, {
+        await calFetch(`/api/calendar/events/${encodeURIComponent(editingId)}`, {
           method: 'PATCH',
           body: JSON.stringify(payload)
         });
       } else {
-        await apiFetch('/api/calendar/events', {
+        await calFetch('/api/calendar/events', {
           method: 'POST',
           body: JSON.stringify(payload)
         });
@@ -270,7 +272,7 @@
     if (!editingId || saving) return;
     saving = true;
     try {
-      await apiFetch(`/api/calendar/events/${encodeURIComponent(editingId)}`, { method: 'DELETE' });
+      await calFetch(`/api/calendar/events/${encodeURIComponent(editingId)}`, { method: 'DELETE' });
       modalOpen = false;
       await loadCalendarsAndEvents();
     } catch (err) {
@@ -355,7 +357,11 @@
       {/if}
 
       <button type="button" class="mwap-btn mwap-btn-primary" onclick={() => openNewModal()}>
-        {calendarStore.isCollaborator ? '+ Add to My Calendar' : '+ New Event'}
+        {calendarStore.isActingAs
+          ? `+ Add to ${calendarStore.actingAsName}'s Calendar`
+          : calendarStore.isCollaborator
+            ? '+ Add to My Calendar'
+            : '+ New Event'}
       </button>
     </div>
   </header>
