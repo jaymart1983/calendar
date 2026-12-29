@@ -2,9 +2,9 @@
 
 ## Private Platform Go Module (`github.com/jaymart1983/homelab-ops/platform`)
 - **GitHub Actions CI:** Add a repository/org secret named `HOMELAB_OPS_READ_TOKEN` (read-only PAT for `jaymart1983/homelab-ops`). `.github/workflows/ci.yml` configures `GOPRIVATE=github.com/jaymart1983/homelab-ops` automatically.
-- **Docker BuildKit:** Pass the same token at image build time:
+- **Docker BuildKit:** Pass the same token at image build time (plus `APP_COMMIT` so the ProfileMenu footer displays the deployed commit SHA):
   ```bash
-  DOCKER_BUILDKIT=1 docker build --secret id=homelab_ops_read_token,env=HOMELAB_OPS_READ_TOKEN -t calendar:latest .
+  DOCKER_BUILDKIT=1 docker build --secret id=homelab_ops_read_token,env=HOMELAB_OPS_READ_TOKEN --build-arg APP_COMMIT="$(git rev-parse --short HEAD)" -t calendar:latest .
   ```
 
 ## Option 1: Local Docker or Podman (Windows, macOS, Linux)

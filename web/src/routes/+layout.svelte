@@ -79,6 +79,7 @@
     profileHref="/settings#profile"
     accountHref="/settings#account"
     notificationsHref="/settings#notifications"
+    version={calendarStore.me?.version}
     onLogout={handleLogout}
   >
     {@render children()}
