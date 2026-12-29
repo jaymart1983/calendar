@@ -79,6 +79,7 @@
     error={authError}
     devLogin={Boolean(calendarStore.me?.dev_login)}
     onDevSignedIn={() => void calendarStore.refresh()}
+    onSignedIn={() => void calendarStore.refresh()}
   />
 {:else}
   {#if calendarStore.isActingAs}
