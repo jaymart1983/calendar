@@ -73,6 +73,14 @@ func main() {
 		})
 		return err
 	})
+	authSvc.SetSMSSender(func(ctx context.Context, to, body string) error {
+		_, err := commsSvc.Send(ctx, comms.OutboundMessage{
+			Channel: comms.ChannelSMS,
+			To:      to,
+			Body:    body,
+		})
+		return err
+	})
 
 	mcpSrv := mcp.NewServer(cfg, mcpStore, authSvc, authStore)
 	mcpSrv.SetServerInfo(mcp.ServerInfo{

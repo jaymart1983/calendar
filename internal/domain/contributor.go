@@ -61,12 +61,27 @@ func (s *Service) allowlistAndProvisionAuthUser(ctx context.Context, email, disp
 	return userID
 }
 
-func (s *Service) sendManagedUserInviteEmail(ctx context.Context, email, displayName string) error {
-	if s.commsSvc == nil || s.cfg == nil || strings.TrimSpace(email) == "" {
-		return nil
+func (s *Service) sendManagedUserInviteEmail(ctx context.Context, email, displayName string) (string, error) {
+	email = strings.ToLower(strings.TrimSpace(email))
+	if email == "" {
+		return "", nil
+	}
+	// Prefer platform/v0.11.0 authSvc.SendUserInvite so invited users get a 1-click 72h invite
+	// link + 6-digit code supporting Passkey, Email/SMS OTP, TOTP, and optional Password onboarding.
+	if s.authSvc != nil {
+		link, err := s.authSvc.SendUserInvite(ctx, email, displayName, "/")
+		if err == nil {
+			return link, nil
+		}
+		if !strings.Contains(err.Error(), "email sender is not configured") {
+			return "", err
+		}
+	}
+	if s.commsSvc == nil || s.cfg == nil {
+		return "", nil
 	}
 	body := fmt.Sprintf(
-		"Hi %s,\n\nYou have been invited to Calendar with your own separate calendar.\n\nSign in with Google or register at:\n%s/\n",
+		"Hi %s,\n\nYou have been invited to Calendar with your own separate calendar.\n\nSign in with Google, Passkey, or Email OTP at:\n%s/\n",
 		displayName, s.cfg.PublicOrigin,
 	)
 	_, err := s.commsSvc.Send(ctx, comms.OutboundMessage{
@@ -75,7 +90,7 @@ func (s *Service) sendManagedUserInviteEmail(ctx context.Context, email, display
 		Subject: "You're invited to Calendar — Shared Calendar Access",
 		Body:    body,
 	})
-	return err
+	return "", err
 }
 
 // handleInviteCollaborator creates a managed user/collaborator profile with OPTIONAL email.
@@ -216,7 +231,7 @@ func (s *Service) handleInviteCollaborator(w http.ResponseWriter, r *http.Reques
 	inviteSent := false
 	shouldSend := email != "" && (req.SendInvite == nil || *req.SendInvite)
 	if shouldSend {
-		if err := s.sendManagedUserInviteEmail(r.Context(), email, displayName); err == nil {
+		if _, err := s.sendManagedUserInviteEmail(r.Context(), email, displayName); err == nil {
 			inviteSent = true
 		}
 	}
@@ -414,7 +429,7 @@ func (s *Service) handleSendCollaboratorInvite(w http.ResponseWriter, r *http.Re
 		return
 	}
 	s.allowlistAndProvisionAuthUser(r.Context(), email, profileDisplayName(prof), prof.Timezone)
-	if err := s.sendManagedUserInviteEmail(r.Context(), email, profileDisplayName(prof)); err != nil {
+	if _, err := s.sendManagedUserInviteEmail(r.Context(), email, profileDisplayName(prof)); err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "send_invite_failed"})
 		return
 	}
