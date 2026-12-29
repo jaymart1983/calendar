@@ -2,7 +2,7 @@ module github.com/jaymart1983/calendar
 
 go 1.26.0
 
-require github.com/jaymart1983/homelab-ops/platform v0.10.3
+require github.com/jaymart1983/homelab-ops/platform v0.10.4
 
 require (
 	github.com/golang-jwt/jwt/v5 v5.4.0 // indirect
