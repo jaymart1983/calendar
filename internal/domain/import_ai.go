@@ -55,7 +55,7 @@ func (s *Service) handleImportParse(w http.ResponseWriter, r *http.Request) {
 
 	// Only household users receive household conflict annotations (collaborators NEVER see private household details!).
 	if prof.IsHousehold() {
-		allEvents, _ := s.store.ListEvents(r.Context(), EventFilter{CalendarID: MainCalendarID})
+		allEvents, _ := s.store.ListEvents(r.Context(), EventFilter{CalendarID: MainCalendarID, IncludeApprovedMain: true})
 		for i := range candidates {
 			st, err1 := time.Parse(time.RFC3339, strings.TrimSpace(candidates[i].StartAt))
 			en, err2 := time.Parse(time.RFC3339, strings.TrimSpace(candidates[i].EndAt))

@@ -62,11 +62,35 @@ export interface CalendarEvent {
   visibility: string;
   share_visibility?: ShareVisibility;
   status: string;
+  created_by_user_id?: string;
+  created_by_name?: string;
+  created_by_email?: string;
+  approved_for_main?: boolean;
+  approved_by_user_id?: string;
+  approved_by_name?: string;
+  approved_at?: string;
+  source_calendar_name?: string;
+  on_main_calendar?: boolean;
   has_conflict?: boolean;
   conflict_ids?: string[];
   read_only?: boolean;
   redacted?: boolean;
   effective_visibility?: MainCalendarAccess;
+}
+
+export interface GoogleAccountInfo {
+  id: string;
+  user_id: string;
+  google_email: string;
+  selected_calendar_id: string;
+  selected_calendar_name: string;
+  sync_calendar: boolean;
+  scrape_gmail: boolean;
+  gmail_enabled: boolean;
+  needs_reconnect: boolean;
+  last_sync_at?: string;
+  gmail_last_checked_at?: string;
+  last_error?: string;
 }
 
 export const SOURCE_LABELS: Record<EventSource, string> = {

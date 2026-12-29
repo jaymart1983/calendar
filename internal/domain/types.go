@@ -125,6 +125,14 @@ type Event struct {
 	ICSFeedID          string         `json:"ics_feed_id,omitempty"`
 	OwnerUserID        string         `json:"owner_user_id,omitempty"`
 	CreatedBy          string         `json:"created_by,omitempty"`
+	CreatedByUserID    string         `json:"created_by_user_id,omitempty"`
+	CreatedByName      string         `json:"created_by_name,omitempty"`
+	CreatedByEmail     string         `json:"created_by_email,omitempty"`
+	ApprovedForMain    bool           `json:"approved_for_main"`
+	ApprovedByUserID   string         `json:"approved_by_user_id,omitempty"`
+	ApprovedByName     string         `json:"approved_by_name,omitempty"`
+	ApprovedAt         *time.Time     `json:"approved_at,omitempty"`
+	MainGoogleEventID  string         `json:"main_google_event_id,omitempty"`
 	Status             string         `json:"status"`
 	Metadata           map[string]any `json:"metadata,omitempty"`
 	CreatedAt          time.Time      `json:"created_at"`
@@ -132,6 +140,8 @@ type Event struct {
 
 	// Computed presentation fields (not persisted directly)
 	OccurrenceID        string   `json:"occurrence_id,omitempty"`
+	SourceCalendarName  string   `json:"source_calendar_name,omitempty"`
+	OnMainCalendar      bool     `json:"on_main_calendar,omitempty"`
 	HasConflict         bool     `json:"has_conflict,omitempty"`
 	ConflictIDs         []string `json:"conflict_ids,omitempty"`
 	ReadOnly            bool     `json:"read_only,omitempty"`
@@ -141,12 +151,13 @@ type Event struct {
 
 // EventFilter scopes event queries.
 type EventFilter struct {
-	CalendarID       string
-	Start            time.Time
-	End              time.Time
-	Source           string
-	ICSFeedID        string
-	IncludeCancelled bool
+	CalendarID          string
+	IncludeApprovedMain bool
+	Start               time.Time
+	End                 time.Time
+	Source              string
+	ICSFeedID           string
+	IncludeCancelled    bool
 }
 
 // FreeSlot represents a computed available time window.
@@ -166,7 +177,10 @@ type GoogleIntegration struct {
 	SelectedCalendarID    string     `json:"selected_calendar_id"`
 	SelectedCalendarName  string     `json:"selected_calendar_name"`
 	SyncToken             string     `json:"-"`
+	SyncCalendar          bool       `json:"sync_calendar"`
+	ScrapeGmail           bool       `json:"scrape_gmail"`
 	GmailEnabled          bool       `json:"gmail_enabled"`
+	NeedsReconnect        bool       `json:"needs_reconnect"`
 	GmailLastCheckedAt    *time.Time `json:"gmail_last_checked_at,omitempty"`
 	LastSyncAt            *time.Time `json:"last_sync_at,omitempty"`
 	LastError             string     `json:"last_error,omitempty"`

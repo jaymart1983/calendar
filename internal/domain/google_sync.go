@@ -50,6 +50,7 @@ func defaultEndpoints() ExternalEndpoints {
 
 type googleOAuthState struct {
 	UserID    string
+	ReturnTo  string
 	ExpiresAt time.Time
 }
 
@@ -62,7 +63,7 @@ func newGoogleOAuthStateStore() *googleOAuthStateStore {
 	return &googleOAuthStateStore{states: make(map[string]googleOAuthState)}
 }
 
-func (st *googleOAuthStateStore) put(hash, userID string, ttl time.Duration) {
+func (st *googleOAuthStateStore) put(hash, userID, returnTo string, ttl time.Duration) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	now := time.Now().UTC()
@@ -71,7 +72,7 @@ func (st *googleOAuthStateStore) put(hash, userID string, ttl time.Duration) {
 			delete(st.states, k)
 		}
 	}
-	st.states[hash] = googleOAuthState{UserID: userID, ExpiresAt: now.Add(ttl)}
+	st.states[hash] = googleOAuthState{UserID: userID, ReturnTo: returnTo, ExpiresAt: now.Add(ttl)}
 }
 
 func (st *googleOAuthStateStore) consume(hash string) (googleOAuthState, bool) {
@@ -116,6 +117,8 @@ func (s *Service) registerGoogleIntegrationRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /api/integrations/google/status", s.requireHousehold(http.HandlerFunc(s.handleGoogleIntegrationStatus)))
 	mux.Handle("GET /api/integrations/google/calendars", s.requireAdmin(http.HandlerFunc(s.handleListGoogleCalendars)))
 	mux.Handle("POST /api/integrations/google/select", s.requireAdmin(http.HandlerFunc(s.handleSelectGoogleCalendar)))
+	mux.Handle("PATCH /api/integrations/google/accounts/{id}", s.requireAdmin(http.HandlerFunc(s.handleUpdateGoogleAccount)))
+	mux.Handle("DELETE /api/integrations/google/accounts/{id}", s.requireAdmin(http.HandlerFunc(s.handleDeleteGoogleAccount)))
 	mux.Handle("POST /api/integrations/google/sync", s.requireHousehold(http.HandlerFunc(s.handleTriggerSync)))
 	mux.Handle("DELETE /api/integrations/google", s.requireAdmin(http.HandlerFunc(s.handleDisconnectGoogle)))
 	mux.Handle("POST /api/calendar/triage/scan", s.requireHousehold(http.HandlerFunc(s.handleScanGmailTriage)))
@@ -123,6 +126,24 @@ func (s *Service) registerGoogleIntegrationRoutes(mux *http.ServeMux) {
 
 func (s *Service) googleIntegrationRedirectURI() string {
 	return strings.TrimRight(s.cfg.PublicOrigin, "/") + "/api/integrations/google/callback"
+}
+
+func sanitizeGoogleReturnTo(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if strings.HasPrefix(raw, "/import") || strings.HasPrefix(raw, "/settings") {
+		if !strings.HasPrefix(raw, "//") && !strings.ContainsAny(raw, "\r\n") {
+			return raw
+		}
+	}
+	return "/import?tab=gmail"
+}
+
+func appendQueryParam(basePath, key, val string) string {
+	sep := "?"
+	if strings.Contains(basePath, "?") {
+		sep = "&"
+	}
+	return basePath + sep + url.QueryEscape(key) + "=" + url.QueryEscape(val)
 }
 
 func (s *Service) handleGoogleIntegrationStart(w http.ResponseWriter, r *http.Request) {
@@ -136,8 +157,9 @@ func (s *Service) handleGoogleIntegrationStart(w http.ResponseWriter, r *http.Re
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "state_generation_failed"})
 		return
 	}
+	returnTo := sanitizeGoogleReturnTo(r.URL.Query().Get("return_to"))
 	stateHash := security.HashToken(s.cfg.SessionKey, state)
-	s.gOAuthStates.put(stateHash, prof.UserID, 10*time.Minute)
+	s.gOAuthStates.put(stateHash, prof.UserID, returnTo, 10*time.Minute)
 
 	http.SetCookie(w, &http.Cookie{
 		Name:     "calendar_gint_state",
@@ -155,7 +177,7 @@ func (s *Service) handleGoogleIntegrationStart(w http.ResponseWriter, r *http.Re
 		"response_type":          {"code"},
 		"scope":                  {googleIntegrationScopes},
 		"access_type":            {"offline"},
-		"prompt":                 {"consent"},
+		"prompt":                 {"select_account consent"},
 		"include_granted_scopes": {"true"},
 		"state":                  {state},
 	}
@@ -164,22 +186,24 @@ func (s *Service) handleGoogleIntegrationStart(w http.ResponseWriter, r *http.Re
 
 func (s *Service) handleGoogleIntegrationCallback(w http.ResponseWriter, r *http.Request) {
 	prof, _ := profileFromContext(r.Context())
+	defaultReturn := "/import?tab=gmail"
 	if errParam := strings.TrimSpace(r.URL.Query().Get("error")); errParam != "" {
-		http.Redirect(w, r, "/settings?google_error="+url.QueryEscape(errParam)+"#integrations", http.StatusSeeOther)
+		http.Redirect(w, r, appendQueryParam(defaultReturn, "google_error", errParam), http.StatusSeeOther)
 		return
 	}
 	code := strings.TrimSpace(r.URL.Query().Get("code"))
 	state := strings.TrimSpace(r.URL.Query().Get("state"))
 	cookie, err := r.Cookie("calendar_gint_state")
 	if code == "" || state == "" || err != nil || cookie.Value != state {
-		http.Redirect(w, r, "/settings?google_error=invalid_state#integrations", http.StatusSeeOther)
+		http.Redirect(w, r, appendQueryParam(defaultReturn, "google_error", "invalid_state"), http.StatusSeeOther)
 		return
 	}
 	entry, ok := s.gOAuthStates.consume(security.HashToken(s.cfg.SessionKey, state))
 	if !ok || entry.UserID != prof.UserID {
-		http.Redirect(w, r, "/settings?google_error=state_expired#integrations", http.StatusSeeOther)
+		http.Redirect(w, r, appendQueryParam(defaultReturn, "google_error", "state_expired"), http.StatusSeeOther)
 		return
 	}
+	returnTo := sanitizeGoogleReturnTo(entry.ReturnTo)
 	// Clear state cookie.
 	http.SetCookie(w, &http.Cookie{
 		Name:     "calendar_gint_state",
@@ -192,19 +216,19 @@ func (s *Service) handleGoogleIntegrationCallback(w http.ResponseWriter, r *http
 	tok, err := s.exchangeGoogleCode(r.Context(), code)
 	if err != nil {
 		s.logger.Warn("google integration token exchange failed", "err", err)
-		http.Redirect(w, r, "/settings?google_error=token_exchange_failed#integrations", http.StatusSeeOther)
+		http.Redirect(w, r, appendQueryParam(returnTo, "google_error", "token_exchange_failed"), http.StatusSeeOther)
 		return
 	}
 	encAccess, err := s.box.Encrypt(tok.AccessToken)
 	if err != nil {
-		http.Redirect(w, r, "/settings?google_error=encrypt_failed#integrations", http.StatusSeeOther)
+		http.Redirect(w, r, appendQueryParam(returnTo, "google_error", "encrypt_failed"), http.StatusSeeOther)
 		return
 	}
 	encRefresh := ""
 	if tok.RefreshToken != "" {
 		encRefresh, err = s.box.Encrypt(tok.RefreshToken)
 		if err != nil {
-			http.Redirect(w, r, "/settings?google_error=encrypt_failed#integrations", http.StatusSeeOther)
+			http.Redirect(w, r, appendQueryParam(returnTo, "google_error", "encrypt_failed"), http.StatusSeeOther)
 			return
 		}
 	}
@@ -213,11 +237,28 @@ func (s *Service) handleGoogleIntegrationCallback(w http.ResponseWriter, r *http
 		googleEmail = prof.Email
 	}
 	expiry := s.nowFn().Add(time.Duration(tok.ExpiresIn) * time.Second)
-	existing, _ := s.store.GetActiveGoogleIntegration(r.Context())
+
+	// Check existing accounts: reconnect matching email in-place, or add as additional Google account.
+	allAccounts, _ := s.store.ListGoogleIntegrations(r.Context())
+	var existing *GoogleIntegration
+	hasCalendarSync := false
+	for i := range allAccounts {
+		if allAccounts[i].SyncCalendar {
+			hasCalendarSync = true
+		}
+		if strings.EqualFold(allAccounts[i].GoogleEmail, googleEmail) {
+			cp := allAccounts[i]
+			existing = &cp
+		}
+	}
+
 	selectedID := "primary"
 	selectedName := "Primary Calendar"
-	gmailEnabled := true
-	if existing != nil && existing.UserID == prof.UserID {
+	syncCalendar := !hasCalendarSync
+	scrapeGmail := true
+	existingID := ""
+	if existing != nil {
+		existingID = existing.ID
 		if existing.SelectedCalendarID != "" {
 			selectedID = existing.SelectedCalendarID
 			selectedName = existing.SelectedCalendarName
@@ -225,9 +266,11 @@ func (s *Service) handleGoogleIntegrationCallback(w http.ResponseWriter, r *http
 		if encRefresh == "" {
 			encRefresh = existing.EncryptedRefreshToken
 		}
-		gmailEnabled = existing.GmailEnabled
+		syncCalendar = existing.SyncCalendar
+		scrapeGmail = existing.ScrapeGmail
 	}
 	_, err = s.store.UpsertGoogleIntegration(r.Context(), &GoogleIntegration{
+		ID:                    existingID,
 		UserID:                prof.UserID,
 		GoogleEmail:           googleEmail,
 		EncryptedRefreshToken: encRefresh,
@@ -235,32 +278,51 @@ func (s *Service) handleGoogleIntegrationCallback(w http.ResponseWriter, r *http
 		TokenExpiry:           &expiry,
 		SelectedCalendarID:    selectedID,
 		SelectedCalendarName:  selectedName,
-		GmailEnabled:          gmailEnabled,
+		SyncCalendar:          syncCalendar,
+		ScrapeGmail:           scrapeGmail,
+		GmailEnabled:          scrapeGmail,
+		NeedsReconnect:        false,
+		LastError:             "",
 	})
 	if err != nil {
-		http.Redirect(w, r, "/settings?google_error=save_failed#integrations", http.StatusSeeOther)
+		http.Redirect(w, r, appendQueryParam(returnTo, "google_error", "save_failed"), http.StatusSeeOther)
 		return
 	}
-	http.Redirect(w, r, "/settings?google=connected#integrations", http.StatusSeeOther)
+	http.Redirect(w, r, appendQueryParam(returnTo, "google", "connected"), http.StatusSeeOther)
 }
 
 func (s *Service) handleGoogleIntegrationStatus(w http.ResponseWriter, r *http.Request) {
-	g, err := s.store.GetActiveGoogleIntegration(r.Context())
-	if errors.Is(err, ErrNotFound) {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"connected":    false,
-			"redirect_uri": s.googleIntegrationRedirectURI(),
-		})
-		return
-	}
+	accounts, err := s.store.ListGoogleIntegrations(r.Context())
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "status_failed"})
 		return
 	}
+	if len(accounts) == 0 {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"connected":    false,
+			"accounts":     []GoogleIntegration{},
+			"redirect_uri": s.googleIntegrationRedirectURI(),
+		})
+		return
+	}
+	var calSyncAcct *GoogleIntegration
+	for i := range accounts {
+		if accounts[i].SyncCalendar {
+			cp := accounts[i]
+			calSyncAcct = &cp
+			break
+		}
+	}
+	primary := accounts[0]
+	if calSyncAcct != nil {
+		primary = *calSyncAcct
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"connected":    true,
-		"integration":  g,
-		"redirect_uri": s.googleIntegrationRedirectURI(),
+		"connected":             true,
+		"accounts":              accounts,
+		"integration":           primary,
+		"calendar_sync_account": calSyncAcct,
+		"redirect_uri":          s.googleIntegrationRedirectURI(),
 	})
 }
 
@@ -272,7 +334,8 @@ type GoogleCalendarSummary struct {
 }
 
 func (s *Service) handleListGoogleCalendars(w http.ResponseWriter, r *http.Request) {
-	cals, err := s.ListGoogleCalendars(r.Context())
+	accountID := strings.TrimSpace(r.URL.Query().Get("account_id"))
+	cals, err := s.ListGoogleCalendarsForAccount(r.Context(), accountID)
 	if errors.Is(err, ErrNotFound) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "google_not_connected"})
 		return
@@ -284,8 +347,104 @@ func (s *Service) handleListGoogleCalendars(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, map[string]any{"calendars": cals})
 }
 
+func (s *Service) handleUpdateGoogleAccount(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	g, err := s.store.GetGoogleIntegration(r.Context(), id)
+	if errors.Is(err, ErrNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "google_account_not_found"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "get_integration_failed"})
+		return
+	}
+	var req struct {
+		CalendarID   *string `json:"calendar_id"`
+		CalendarName *string `json:"calendar_name"`
+		SyncCalendar *bool   `json:"sync_calendar"`
+		ScrapeGmail  *bool   `json:"scrape_gmail"`
+		GmailEnabled *bool   `json:"gmail_enabled"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
+		return
+	}
+	if req.CalendarID != nil && strings.TrimSpace(*req.CalendarID) != "" {
+		cid := strings.TrimSpace(*req.CalendarID)
+		if g.SelectedCalendarID != cid {
+			g.SyncToken = ""
+		}
+		g.SelectedCalendarID = cid
+		if req.CalendarName != nil {
+			g.SelectedCalendarName = strings.TrimSpace(*req.CalendarName)
+		}
+	}
+	if req.SyncCalendar != nil {
+		g.SyncCalendar = *req.SyncCalendar
+	}
+	if req.ScrapeGmail != nil {
+		g.ScrapeGmail = *req.ScrapeGmail
+		g.GmailEnabled = *req.ScrapeGmail
+	} else if req.GmailEnabled != nil {
+		g.ScrapeGmail = *req.GmailEnabled
+		g.GmailEnabled = *req.GmailEnabled
+	}
+
+	// Ensure only one connected account drives the Shared Google Calendar bidirectional link at a time.
+	if g.SyncCalendar {
+		if all, lerr := s.store.ListGoogleIntegrations(r.Context()); lerr == nil {
+			for i := range all {
+				if all[i].ID != g.ID && all[i].SyncCalendar {
+					all[i].SyncCalendar = false
+					_, _ = s.store.UpsertGoogleIntegration(r.Context(), &all[i])
+				}
+			}
+		}
+	}
+
+	updated, err := s.store.UpsertGoogleIntegration(r.Context(), g)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "save_failed"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"account": updated, "integration": updated})
+}
+
+func (s *Service) handleDeleteGoogleAccount(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "account_id_required"})
+		return
+	}
+	if err := s.store.DeleteGoogleIntegration(r.Context(), id); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "disconnect_failed"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 func (s *Service) handleSelectGoogleCalendar(w http.ResponseWriter, r *http.Request) {
-	g, err := s.store.GetActiveGoogleIntegration(r.Context())
+	var req struct {
+		AccountID    string `json:"account_id"`
+		CalendarID   string `json:"calendar_id"`
+		CalendarName string `json:"calendar_name"`
+		SyncCalendar *bool  `json:"sync_calendar"`
+		ScrapeGmail  *bool  `json:"scrape_gmail"`
+		GmailEnabled *bool  `json:"gmail_enabled"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
+		return
+	}
+	var (
+		g   *GoogleIntegration
+		err error
+	)
+	if strings.TrimSpace(req.AccountID) != "" {
+		g, err = s.store.GetGoogleIntegration(r.Context(), strings.TrimSpace(req.AccountID))
+	} else {
+		g, err = s.store.GetActiveGoogleIntegration(r.Context())
+	}
 	if errors.Is(err, ErrNotFound) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "google_not_connected"})
 		return
@@ -294,35 +453,47 @@ func (s *Service) handleSelectGoogleCalendar(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "get_integration_failed"})
 		return
 	}
-	var req struct {
-		CalendarID   string `json:"calendar_id"`
-		CalendarName string `json:"calendar_name"`
-		GmailEnabled *bool  `json:"gmail_enabled"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
-		return
-	}
 	if strings.TrimSpace(req.CalendarID) != "" {
 		if g.SelectedCalendarID != strings.TrimSpace(req.CalendarID) {
 			g.SyncToken = ""
 		}
 		g.SelectedCalendarID = strings.TrimSpace(req.CalendarID)
 		g.SelectedCalendarName = strings.TrimSpace(req.CalendarName)
+		if req.SyncCalendar == nil {
+			g.SyncCalendar = true
+		}
 	}
-	if req.GmailEnabled != nil {
+	if req.SyncCalendar != nil {
+		g.SyncCalendar = *req.SyncCalendar
+	}
+	if req.ScrapeGmail != nil {
+		g.ScrapeGmail = *req.ScrapeGmail
+		g.GmailEnabled = *req.ScrapeGmail
+	} else if req.GmailEnabled != nil {
+		g.ScrapeGmail = *req.GmailEnabled
 		g.GmailEnabled = *req.GmailEnabled
+	}
+	if g.SyncCalendar {
+		if all, lerr := s.store.ListGoogleIntegrations(r.Context()); lerr == nil {
+			for i := range all {
+				if all[i].ID != g.ID && all[i].SyncCalendar {
+					all[i].SyncCalendar = false
+					_, _ = s.store.UpsertGoogleIntegration(r.Context(), &all[i])
+				}
+			}
+		}
 	}
 	updated, err := s.store.UpsertGoogleIntegration(r.Context(), g)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "save_failed"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"integration": updated})
+	writeJSON(w, http.StatusOK, map[string]any{"account": updated, "integration": updated})
 }
 
 func (s *Service) handleDisconnectGoogle(w http.ResponseWriter, r *http.Request) {
-	if err := s.store.DeleteGoogleIntegration(r.Context(), ""); err != nil {
+	accountID := strings.TrimSpace(r.URL.Query().Get("account_id"))
+	if err := s.store.DeleteGoogleIntegration(r.Context(), accountID); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "disconnect_failed"})
 		return
 	}
@@ -456,10 +627,31 @@ func (s *Service) fetchGoogleUserEmail(ctx context.Context, accessToken string) 
 	return strings.ToLower(strings.TrimSpace(info.Email))
 }
 
+func (s *Service) getCalendarSyncIntegration(ctx context.Context) (*GoogleIntegration, error) {
+	accounts, err := s.store.ListGoogleIntegrations(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range accounts {
+		if accounts[i].SyncCalendar {
+			cp := accounts[i]
+			return &cp, nil
+		}
+	}
+	return nil, ErrNotFound
+}
+
 func (s *Service) getGoogleAccessToken(ctx context.Context) (*GoogleIntegration, string, error) {
-	g, err := s.store.GetActiveGoogleIntegration(ctx)
+	g, err := s.getCalendarSyncIntegration(ctx)
 	if err != nil {
 		return nil, "", err
+	}
+	return s.getGoogleAccessTokenFor(ctx, g)
+}
+
+func (s *Service) getGoogleAccessTokenFor(ctx context.Context, g *GoogleIntegration) (*GoogleIntegration, string, error) {
+	if g == nil {
+		return nil, "", ErrNotFound
 	}
 	now := s.nowFn()
 	if g.EncryptedAccessToken != "" && g.TokenExpiry != nil && g.TokenExpiry.After(now.Add(2*time.Minute)) {
@@ -469,14 +661,21 @@ func (s *Service) getGoogleAccessToken(ctx context.Context) (*GoogleIntegration,
 		}
 	}
 	if g.EncryptedRefreshToken == "" {
-		return g, "", errors.New("google refresh token missing; reconnect Google integration")
+		g.NeedsReconnect = true
+		g.LastError = "google refresh token missing; reconnect Google integration"
+		_, _ = s.store.UpsertGoogleIntegration(ctx, g)
+		return g, "", errors.New(g.LastError)
 	}
 	refreshPlain, err := s.box.Decrypt(g.EncryptedRefreshToken)
 	if err != nil {
+		g.NeedsReconnect = true
+		g.LastError = fmt.Sprintf("decrypt refresh token: %v", err)
+		_, _ = s.store.UpsertGoogleIntegration(ctx, g)
 		return g, "", fmt.Errorf("decrypt refresh token: %w", err)
 	}
 	refreshed, err := s.refreshGoogleToken(ctx, refreshPlain)
 	if err != nil {
+		g.NeedsReconnect = true
 		g.LastError = err.Error()
 		_, _ = s.store.UpsertGoogleIntegration(ctx, g)
 		return g, "", err
@@ -488,6 +687,7 @@ func (s *Service) getGoogleAccessToken(ctx context.Context) (*GoogleIntegration,
 	exp := now.Add(time.Duration(refreshed.ExpiresIn) * time.Second)
 	g.EncryptedAccessToken = encAccess
 	g.TokenExpiry = &exp
+	g.NeedsReconnect = false
 	g.LastError = ""
 	updated, _ := s.store.UpsertGoogleIntegration(ctx, g)
 	if updated != nil {
@@ -496,9 +696,26 @@ func (s *Service) getGoogleAccessToken(ctx context.Context) (*GoogleIntegration,
 	return g, refreshed.AccessToken, nil
 }
 
-// ListGoogleCalendars lists calendars accessible to the connected admin Google account.
+// ListGoogleCalendars lists calendars accessible to the active calendar-sync Google account.
 func (s *Service) ListGoogleCalendars(ctx context.Context) ([]GoogleCalendarSummary, error) {
-	_, token, err := s.getGoogleAccessToken(ctx)
+	return s.ListGoogleCalendarsForAccount(ctx, "")
+}
+
+// ListGoogleCalendarsForAccount lists Google calendars for a specific connected account (or active account if empty).
+func (s *Service) ListGoogleCalendarsForAccount(ctx context.Context, accountID string) ([]GoogleCalendarSummary, error) {
+	var (
+		g   *GoogleIntegration
+		err error
+	)
+	if strings.TrimSpace(accountID) != "" {
+		g, err = s.store.GetGoogleIntegration(ctx, strings.TrimSpace(accountID))
+	} else {
+		g, err = s.store.GetActiveGoogleIntegration(ctx)
+	}
+	if err != nil {
+		return nil, err
+	}
+	_, token, err := s.getGoogleAccessTokenFor(ctx, g)
 	if err != nil {
 		return nil, err
 	}
@@ -562,9 +779,18 @@ type gcalEventPayload struct {
 }
 
 // PushEventToGoogle creates or updates ev on the selected shared Google Calendar with loop-prevention metadata.
+// Supports both native Main Shared Calendar events (external_id) and admin-approved collaborator events (main_google_event_id).
 func (s *Service) PushEventToGoogle(ctx context.Context, ev *Event) error {
+	if ev == nil {
+		return nil
+	}
+	isCollaboratorApproved := ev.CalendarID != "" && ev.CalendarID != MainCalendarID && ev.ApprovedForMain
+	isMainNative := ev.CalendarID == "" || ev.CalendarID == MainCalendarID
+	if !isMainNative && !isCollaboratorApproved {
+		return nil
+	}
 	g, token, err := s.getGoogleAccessToken(ctx)
-	if errors.Is(err, ErrNotFound) || g == nil || g.SelectedCalendarID == "" {
+	if errors.Is(err, ErrNotFound) || g == nil || !g.SyncCalendar || g.SelectedCalendarID == "" {
 		return nil
 	}
 	if err != nil {
@@ -598,12 +824,17 @@ func (s *Service) PushEventToGoogle(ctx context.Context, ev *Event) error {
 	}
 	rawBody, _ := json.Marshal(payload)
 
+	targetGoogleID := ev.ExternalID
+	if isCollaboratorApproved {
+		targetGoogleID = ev.MainGoogleEventID
+	}
+
 	calEsc := url.PathEscape(g.SelectedCalendarID)
 	method := http.MethodPost
 	endpoint := fmt.Sprintf("%s/calendars/%s/events", s.endpoints.GoogleCalendarURL, calEsc)
-	if ev.ExternalID != "" && (ev.ExternalCalendarID == "" || ev.ExternalCalendarID == g.SelectedCalendarID) {
+	if targetGoogleID != "" && (ev.ExternalCalendarID == "" || ev.ExternalCalendarID == g.SelectedCalendarID) {
 		method = http.MethodPatch
-		endpoint = fmt.Sprintf("%s/calendars/%s/events/%s", s.endpoints.GoogleCalendarURL, calEsc, url.PathEscape(ev.ExternalID))
+		endpoint = fmt.Sprintf("%s/calendars/%s/events/%s", s.endpoints.GoogleCalendarURL, calEsc, url.PathEscape(targetGoogleID))
 	}
 
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(rawBody))
@@ -622,7 +853,11 @@ func (s *Service) PushEventToGoogle(ctx context.Context, ev *Event) error {
 	}
 	var created gcalEventPayload
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 128<<10)).Decode(&created); err == nil && created.ID != "" {
-		ev.ExternalID = created.ID
+		if isCollaboratorApproved {
+			ev.MainGoogleEventID = created.ID
+		} else {
+			ev.ExternalID = created.ID
+		}
 		ev.ExternalETag = created.ETag
 		ev.ExternalCalendarID = g.SelectedCalendarID
 		_, _ = s.store.UpdateEvent(ctx, ev)
@@ -630,13 +865,20 @@ func (s *Service) PushEventToGoogle(ctx context.Context, ev *Event) error {
 	return nil
 }
 
-// DeleteEventFromGoogle removes an event from the shared Google Calendar by external_id.
+// DeleteEventFromGoogle removes an event from the shared Google Calendar by external_id or main_google_event_id.
 func (s *Service) DeleteEventFromGoogle(ctx context.Context, ev *Event) error {
-	if ev == nil || ev.ExternalID == "" {
+	if ev == nil {
+		return nil
+	}
+	targetGoogleID := ev.ExternalID
+	if ev.CalendarID != "" && ev.CalendarID != MainCalendarID && ev.MainGoogleEventID != "" {
+		targetGoogleID = ev.MainGoogleEventID
+	}
+	if targetGoogleID == "" {
 		return nil
 	}
 	g, token, err := s.getGoogleAccessToken(ctx)
-	if errors.Is(err, ErrNotFound) || g == nil || g.SelectedCalendarID == "" {
+	if errors.Is(err, ErrNotFound) || g == nil || !g.SyncCalendar || g.SelectedCalendarID == "" {
 		return nil
 	}
 	if err != nil {
@@ -646,7 +888,7 @@ func (s *Service) DeleteEventFromGoogle(ctx context.Context, ev *Event) error {
 	if calID == "" {
 		calID = g.SelectedCalendarID
 	}
-	endpoint := fmt.Sprintf("%s/calendars/%s/events/%s", s.endpoints.GoogleCalendarURL, url.PathEscape(calID), url.PathEscape(ev.ExternalID))
+	endpoint := fmt.Sprintf("%s/calendars/%s/events/%s", s.endpoints.GoogleCalendarURL, url.PathEscape(calID), url.PathEscape(targetGoogleID))
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint, nil)
 	if err != nil {
 		return err
@@ -765,11 +1007,19 @@ func (s *Service) SyncGoogleCalendar(ctx context.Context) (int, error) {
 				existing.Timezone = tz
 			}
 			existing.RRule = rrule
-			existing.ExternalID = item.ID
+			if existing.CalendarID != MainCalendarID && existing.ApprovedForMain {
+				existing.MainGoogleEventID = item.ID
+			} else {
+				existing.ExternalID = item.ID
+			}
 			existing.ExternalETag = item.ETag
 			existing.ExternalCalendarID = g.SelectedCalendarID
 			_, _ = s.store.UpdateEvent(ctx, existing)
 		} else {
+			creatorName := "Google Calendar"
+			if g.GoogleEmail != "" {
+				creatorName = g.GoogleEmail
+			}
 			_, _ = s.store.CreateEvent(ctx, &Event{
 				CalendarID:         MainCalendarID,
 				Title:              title,
@@ -788,6 +1038,9 @@ func (s *Service) SyncGoogleCalendar(ctx context.Context) (int, error) {
 				ExternalCalendarID: g.SelectedCalendarID,
 				OwnerUserID:        g.UserID,
 				CreatedBy:          g.UserID,
+				CreatedByUserID:    g.UserID,
+				CreatedByName:      creatorName,
+				CreatedByEmail:     g.GoogleEmail,
 				Status:             EventStatusConfirmed,
 			})
 		}
@@ -846,20 +1099,65 @@ type extractedEventCandidate struct {
 	Confidence  float64 `json:"confidence"`
 }
 
-// ScanGmailForScheduleItems polls recent Gmail messages, uses Gemini to extract candidate events,
-// checks household conflicts, and writes new items to calendar.ai_triage_items.
+// ScanGmailForScheduleItems polls recent Gmail messages across ALL connected Google accounts
+// with scrape_gmail=true, uses Gemini to extract candidate events, checks household conflicts,
+// and writes new items to calendar.ai_triage_items.
 func (s *Service) ScanGmailForScheduleItems(ctx context.Context) (int, error) {
-	g, token, err := s.getGoogleAccessToken(ctx)
+	accounts, err := s.store.ListGoogleIntegrations(ctx)
 	if err != nil {
 		return 0, err
 	}
-	if !g.GmailEnabled {
-		return 0, nil
+	if len(accounts) == 0 {
+		return 0, ErrNotFound
 	}
 	if strings.TrimSpace(s.cfg.GeminiAPIKey) == "" {
 		return 0, nil
 	}
 
+	existingTriage, _ := s.store.ListTriageItems(ctx, "")
+	seenRefs := make(map[string]bool, len(existingTriage))
+	for _, it := range existingTriage {
+		if it.SourceRef != "" {
+			seenRefs[it.Source+":"+it.SourceRef] = true
+		}
+	}
+
+	allEvents, _ := s.store.ListEvents(ctx, EventFilter{CalendarID: MainCalendarID, IncludeApprovedMain: true})
+
+	totalAdded := 0
+	var firstErr error
+	for i := range accounts {
+		acct := accounts[i]
+		if !acct.ScrapeGmail {
+			continue
+		}
+		g, token, tokErr := s.getGoogleAccessTokenFor(ctx, &acct)
+		if tokErr != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("%s: %w", acct.GoogleEmail, tokErr)
+			}
+			continue
+		}
+		added, scanErr := s.scanSingleGmailAccount(ctx, g, token, allEvents, seenRefs)
+		if scanErr != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("%s: %w", g.GoogleEmail, scanErr)
+			}
+			continue
+		}
+		totalAdded += added
+	}
+
+	if totalAdded > 0 {
+		s.broadcastEvent("calendar.triage.added", fmt.Sprintf("%d", totalAdded))
+	}
+	if totalAdded == 0 && firstErr != nil {
+		return 0, firstErr
+	}
+	return totalAdded, nil
+}
+
+func (s *Service) scanSingleGmailAccount(ctx context.Context, g *GoogleIntegration, token string, allEvents []Event, seenRefs map[string]bool) (int, error) {
 	listURL := s.endpoints.GmailAPIURL + "/users/me/messages?q=" + url.QueryEscape("newer_than:7d") + "&maxResults=15"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, listURL, nil)
 	if err != nil {
@@ -871,6 +1169,12 @@ func (s *Service) ScanGmailForScheduleItems(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		g.NeedsReconnect = true
+		g.LastError = "gmail unauthorized; reconnect Google account"
+		_, _ = s.store.UpsertGoogleIntegration(ctx, g)
+		return 0, fmt.Errorf("gmail list messages HTTP %d", resp.StatusCode)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return 0, fmt.Errorf("gmail list messages HTTP %d", resp.StatusCode)
 	}
@@ -883,15 +1187,6 @@ func (s *Service) ScanGmailForScheduleItems(ctx context.Context) (int, error) {
 		return 0, err
 	}
 
-	existingTriage, _ := s.store.ListTriageItems(ctx, "")
-	seenRefs := make(map[string]bool, len(existingTriage))
-	for _, it := range existingTriage {
-		if it.SourceRef != "" {
-			seenRefs[it.Source+":"+it.SourceRef] = true
-		}
-	}
-
-	allEvents, _ := s.store.ListEvents(ctx, EventFilter{CalendarID: MainCalendarID})
 	tz := "America/Chicago"
 	if prof, err := s.store.GetProfileByUserID(ctx, g.UserID); err == nil && prof.Timezone != "" {
 		tz = prof.Timezone
@@ -902,8 +1197,9 @@ func (s *Service) ScanGmailForScheduleItems(ctx context.Context) (int, error) {
 		if m.ID == "" {
 			continue
 		}
-		ref := "gmail:" + m.ID
-		if seenRefs["gmail:"+ref] {
+		ref := "gmail:" + g.GoogleEmail + ":" + m.ID
+		legacyRef := "gmail:" + m.ID
+		if seenRefs["gmail:"+ref] || seenRefs["gmail:"+legacyRef] {
 			continue
 		}
 		subject, snippet, bodyText, err := s.fetchGmailMessage(ctx, token, m.ID)
@@ -932,10 +1228,16 @@ func (s *Service) ScanGmailForScheduleItems(ctx context.Context) (int, error) {
 				itemRef = fmt.Sprintf("%s#%d", ref, idx)
 			}
 			conflictWarn := formatConflictWarning(FindConflictsForInterval(allEvents, startAt.UTC(), endAt.UTC()))
+			subWithAcct := subject
+			if g.GoogleEmail != "" && subject != "" {
+				subWithAcct = fmt.Sprintf("[%s] %s", g.GoogleEmail, subject)
+			} else if g.GoogleEmail != "" {
+				subWithAcct = "[" + g.GoogleEmail + "]"
+			}
 			_, err := s.store.UpsertTriageItem(ctx, &TriageItem{
 				Source:          "gmail",
 				SourceRef:       itemRef,
-				SourceSubject:   subject,
+				SourceSubject:   subWithAcct,
 				SourceSnippet:   snippet,
 				Title:           strings.TrimSpace(c.Title),
 				Description:     strings.TrimSpace(c.Description),
@@ -950,6 +1252,7 @@ func (s *Service) ScanGmailForScheduleItems(ctx context.Context) (int, error) {
 				CreatedBy:       g.UserID,
 			})
 			if err == nil {
+				seenRefs["gmail:"+itemRef] = true
 				added++
 			}
 		}
@@ -957,10 +1260,8 @@ func (s *Service) ScanGmailForScheduleItems(ctx context.Context) (int, error) {
 
 	now := s.nowFn()
 	g.GmailLastCheckedAt = &now
+	g.NeedsReconnect = false
 	_, _ = s.store.UpsertGoogleIntegration(ctx, g)
-	if added > 0 {
-		s.broadcastEvent("calendar.triage.added", fmt.Sprintf("%d", added))
-	}
 	return added, nil
 }
 

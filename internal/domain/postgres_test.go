@@ -52,7 +52,7 @@ func TestPostgresStoreRoundTrip(t *testing.T) {
 		t.Fatalf("upsert collaborator calendar: %+v err=%v", collabCal, err)
 	}
 
-	// Event CRUD on Main Shared Calendar with share_visibility
+	// Event CRUD on Main Shared Calendar with share_visibility + provenance (migrations 0008 & 0009)
 	now := time.Now().UTC().Truncate(time.Second)
 	ev, err := st.CreateEvent(ctx, &Event{
 		CalendarID:      MainCalendarID,
@@ -65,17 +65,91 @@ func TestPostgresStoreRoundTrip(t *testing.T) {
 		ShareVisibility: ShareVisibilityTitlesOnly,
 		OwnerUserID:     prof.UserID,
 		CreatedBy:       prof.UserID,
+		CreatedByUserID: prof.UserID,
+		CreatedByName:   prof.DisplayName,
+		CreatedByEmail:  prof.Email,
 		Status:          EventStatusConfirmed,
 	})
 	if err != nil {
 		t.Fatalf("create event: %v", err)
 	}
-	if ev.CalendarID != MainCalendarID || ev.ShareVisibility != ShareVisibilityTitlesOnly {
-		t.Fatalf("unexpected calendar_id/share_visibility: %+v", ev)
+	if ev.CalendarID != MainCalendarID || ev.ShareVisibility != ShareVisibilityTitlesOnly || ev.CreatedByName != "PG Admin" {
+		t.Fatalf("unexpected calendar_id/share_visibility/provenance: %+v", ev)
 	}
-	listed, err := st.ListEvents(ctx, EventFilter{CalendarID: MainCalendarID, Start: now, End: now.Add(4 * time.Hour)})
-	if err != nil || len(listed) == 0 {
-		t.Fatalf("list events: len=%d err=%v", len(listed), err)
+
+	// Collaborator event approved onto Main Shared Calendar + main_google_event_id persistence (migration 0009)
+	collabEv, err := st.CreateEvent(ctx, &Event{
+		CalendarID:      collabCal.ID,
+		Title:           "Collaborator Approved Shift",
+		StartAt:         now.Add(3 * time.Hour),
+		EndAt:           now.Add(4 * time.Hour),
+		Timezone:        "America/Chicago",
+		Source:          SourceCollaborator,
+		Visibility:      VisibilityContributorOnly,
+		ShareVisibility: ShareVisibilityFullDetails,
+		OwnerUserID:     "pg_collab_1",
+		CreatedBy:       "pg_collab_1",
+		CreatedByUserID: "pg_collab_1",
+		CreatedByName:   "Alex Collab",
+		CreatedByEmail:  "alex@example.com",
+		ApprovedForMain: false,
+		Status:          EventStatusConfirmed,
+	})
+	if err != nil {
+		t.Fatalf("create collab event: %v", err)
+	}
+	approvedAt := now
+	collabEv.ApprovedForMain = true
+	collabEv.ApprovedByUserID = prof.UserID
+	collabEv.ApprovedByName = prof.DisplayName
+	collabEv.ApprovedAt = &approvedAt
+	collabEv.MainGoogleEventID = "gcal_pg_approved_1"
+	collabEv.ExternalCalendarID = "shared@example.com"
+	updatedCollab, err := st.UpdateEvent(ctx, collabEv)
+	if err != nil || !updatedCollab.ApprovedForMain || updatedCollab.MainGoogleEventID != "gcal_pg_approved_1" {
+		t.Fatalf("update approved collab event: %+v err=%v", updatedCollab, err)
+	}
+	byMainG, err := st.GetEventByExternalID(ctx, "shared@example.com", "gcal_pg_approved_1")
+	if err != nil || byMainG.ID != collabEv.ID {
+		t.Fatalf("lookup by main_google_event_id: %+v err=%v", byMainG, err)
+	}
+
+	// IncludeApprovedMain returns BOTH main event and approved collaborator event
+	listed, err := st.ListEvents(ctx, EventFilter{CalendarID: MainCalendarID, IncludeApprovedMain: true, Start: now, End: now.Add(5 * time.Hour)})
+	if err != nil || len(listed) < 2 {
+		t.Fatalf("list events with IncludeApprovedMain: len=%d err=%v", len(listed), err)
+	}
+
+	// Multi-account Google integrations under single admin user_id (migration 0009)
+	g1, err := st.UpsertGoogleIntegration(ctx, &GoogleIntegration{
+		UserID:       prof.UserID,
+		GoogleEmail:  "pg-acct1@example.com",
+		SyncCalendar: true,
+		ScrapeGmail:  true,
+		GmailEnabled: true,
+	})
+	if err != nil {
+		t.Fatalf("upsert google acct1: %v", err)
+	}
+	g2, err := st.UpsertGoogleIntegration(ctx, &GoogleIntegration{
+		UserID:         prof.UserID,
+		GoogleEmail:    "pg-acct2@example.com",
+		SyncCalendar:   false,
+		ScrapeGmail:    true,
+		GmailEnabled:   true,
+		NeedsReconnect: true,
+	})
+	if err != nil {
+		t.Fatalf("upsert google acct2: %v", err)
+	}
+	allG, err := st.ListGoogleIntegrations(ctx)
+	if err != nil || len(allG) < 2 {
+		t.Fatalf("list google accounts: len=%d err=%v", len(allG), err)
+	}
+	_ = st.DeleteGoogleIntegration(ctx, g1.ID)
+	_ = st.DeleteGoogleIntegration(ctx, g2.ID)
+	if err := st.DeleteEvent(ctx, collabEv.ID); err != nil {
+		t.Fatalf("delete collab event: %v", err)
 	}
 	if err := st.DeleteEvent(ctx, ev.ID); err != nil {
 		t.Fatalf("delete event: %v", err)

@@ -28,6 +28,7 @@
   // Create / edit modal state
   let modalOpen = $state(false);
   let editingId = $state('');
+  let editingEvent = $state<CalendarEvent | null>(null);
   let formTitle = $state('');
   let formLocation = $state('');
   let formDescription = $state('');
@@ -37,6 +38,7 @@
   let formRRule = $state('');
   let formShareVis = $state<ShareVisibility>('inherit');
   let saving = $state(false);
+  let approvingMain = $state(false);
 
   // Read-only event preview modal state (for collaborator viewing Main Shared Calendar or household viewing collaborator calendar)
   let previewEvent = $state<CalendarEvent | null>(null);
@@ -55,8 +57,18 @@
   }
 
   function calendarNameForEvent(ev: CalendarEvent): string {
+    if (ev.source_calendar_name) return ev.source_calendar_name;
     const cal = calendarById.get(ev.calendar_id || 'main');
     return cal?.name || 'Main Shared Calendar';
+  }
+
+  function approvedBadgeText(ev: CalendarEvent): string {
+    return `Main Shared · From ${calendarNameForEvent(ev)}`;
+  }
+
+  function addedByText(ev: CalendarEvent): string {
+    if (ev.created_by_name) return `Added by ${ev.created_by_name}`;
+    return '';
   }
 
   function rangeForView(mode: ViewMode, d: Date): { start: Date; end: Date } {
@@ -134,7 +146,9 @@
   const visibleEvents = $derived.by(() =>
     events.filter((ev) => {
       const cid = ev.calendar_id || 'main';
-      return enabledCalIds[cid] !== false;
+      if (enabledCalIds[cid] !== false) return true;
+      if (ev.approved_for_main && enabledCalIds['main'] !== false) return true;
+      return false;
     })
   );
 
@@ -156,6 +170,7 @@
     start.setHours(9, 0, 0, 0);
     const end = new Date(start.getTime() + 60 * 60 * 1000);
     editingId = '';
+    editingEvent = null;
     formTitle = '';
     formLocation = '';
     formDescription = '';
@@ -173,6 +188,7 @@
       return;
     }
     editingId = ev.id;
+    editingEvent = ev;
     formTitle = ev.title;
     formLocation = ev.location || '';
     formDescription = ev.description || '';
@@ -182,6 +198,32 @@
     formRRule = ev.rrule || '';
     formShareVis = (ev.share_visibility as ShareVisibility) || 'inherit';
     modalOpen = true;
+  }
+
+  async function toggleApproveForMain(ev: CalendarEvent, approved: boolean) {
+    if (approvingMain) return;
+    approvingMain = true;
+    errorMsg = '';
+    try {
+      const res = await apiFetch<{ event: CalendarEvent }>(
+        `/api/calendar/events/${encodeURIComponent(ev.id)}/approve-main`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ approved })
+        }
+      );
+      if (previewEvent?.id === ev.id) {
+        previewEvent = { ...res.event, read_only: ev.read_only };
+      }
+      if (editingEvent?.id === ev.id) {
+        editingEvent = res.event;
+      }
+      await loadCalendarsAndEvents();
+    } catch (err) {
+      errorMsg = err instanceof Error ? err.message : 'Failed to update Main Calendar approval';
+    } finally {
+      approvingMain = false;
+    }
   }
 
   async function saveEvent(e: SubmitEvent) {
@@ -380,10 +422,17 @@
                 class="ev-chip"
                 class:conflict={ev.has_conflict}
                 style="border-left:3px solid {colorForEvent(ev)};"
+                title={[
+                  ev.title,
+                  addedByText(ev),
+                  ev.approved_for_main ? approvedBadgeText(ev) : calendarNameForEvent(ev)
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
                 onclick={() => openEvent(ev)}
               >
                 <span class="ev-chip-title">
-                  {#if !ev.all_day}{formatTimeShort(ev.start_at, tz)} {/if}{ev.title}
+                  {#if ev.approved_for_main}★ {/if}{#if !ev.all_day}{formatTimeShort(ev.start_at, tz)} {/if}{ev.title}
                 </span>
               </button>
             {/each}
@@ -431,6 +480,16 @@
                 {#if ev.location}
                   <span class="ev-loc">{ev.location}</span>
                 {/if}
+                <div class="ev-provenance">
+                  {#if addedByText(ev)}
+                    <span>{addedByText(ev)}</span>
+                  {/if}
+                  {#if ev.approved_for_main}
+                    <span class="cal-badge approved-main">{approvedBadgeText(ev)}</span>
+                  {:else}
+                    <span class="cal-badge">{calendarNameForEvent(ev)}</span>
+                  {/if}
+                </div>
                 {#if ev.has_conflict}
                   <span class="cal-badge conflict">Conflict</span>
                 {/if}
@@ -459,7 +518,11 @@
             <div class="agenda-body">
               <div class="agenda-title">
                 <strong>{ev.title}</strong>
-                <span class="cal-badge">{calendarNameForEvent(ev)}</span>
+                {#if ev.approved_for_main}
+                  <span class="cal-badge approved-main">{approvedBadgeText(ev)}</span>
+                {:else}
+                  <span class="cal-badge">{calendarNameForEvent(ev)}</span>
+                {/if}
                 {#if calendarStore.isHousehold && ev.share_visibility && ev.share_visibility !== 'inherit'}
                   <span class="cal-badge">{ev.share_visibility}</span>
                 {/if}
@@ -467,9 +530,9 @@
                   <span class="cal-badge conflict">Conflict</span>
                 {/if}
               </div>
-              {#if ev.location}
-                <div class="ev-loc">{ev.location}</div>
-              {/if}
+              <div class="ev-loc">
+                {#if addedByText(ev)}{addedByText(ev)}{/if}{#if addedByText(ev) && ev.location} · {/if}{#if ev.location}{ev.location}{/if}
+              </div>
             </div>
           </button>
         {/each}
@@ -496,15 +559,19 @@
             <div class="agenda-body">
               <div class="agenda-title">
                 <strong>{ev.title}</strong>
-                <span class="cal-badge">{calendarNameForEvent(ev)}</span>
+                {#if ev.approved_for_main}
+                  <span class="cal-badge approved-main">{approvedBadgeText(ev)}</span>
+                {:else}
+                  <span class="cal-badge">{calendarNameForEvent(ev)}</span>
+                {/if}
                 <span class="cal-badge">{SOURCE_LABELS[ev.source as EventSource] || ev.source}</span>
                 {#if ev.has_conflict}
                   <span class="cal-badge conflict">Conflict</span>
                 {/if}
               </div>
-              {#if ev.location}
-                <div class="ev-loc">{ev.location}</div>
-              {/if}
+              <div class="ev-loc">
+                {#if addedByText(ev)}{addedByText(ev)}{/if}{#if addedByText(ev) && ev.location} · {/if}{#if ev.location}{ev.location}{/if}
+              </div>
             </div>
           </button>
         {/each}
@@ -523,6 +590,26 @@
   onClose={() => (modalOpen = false)}
 >
   <form class="event-form" onsubmit={saveEvent}>
+    {#if editingEvent}
+      <div class="provenance-banner">
+        <div style="display:flex;gap:0.4rem;flex-wrap:wrap;align-items:center;">
+          {#if editingEvent.approved_for_main}
+            <span class="cal-badge approved-main">{approvedBadgeText(editingEvent)}</span>
+          {:else}
+            <span class="cal-badge">{calendarNameForEvent(editingEvent)}</span>
+          {/if}
+          {#if addedByText(editingEvent)}
+            <span style="font-size:0.82rem;color:var(--text-muted);">{addedByText(editingEvent)}</span>
+          {/if}
+        </div>
+        {#if editingEvent.approved_for_main}
+          <div style="font-size:0.78rem;color:var(--text-muted);">
+            Approved for Main Shared Calendar{#if editingEvent.approved_by_name} by {editingEvent.approved_by_name}{/if} — edits stay synced automatically without re-approval.
+          </div>
+        {/if}
+      </div>
+    {/if}
+
     <label class="field">
       <span>Title</span>
       <input class="mwap-input" required placeholder="Event title…" bind:value={formTitle} />
@@ -599,11 +686,23 @@
   onClose={() => (previewEvent = null)}
 >
   {#if previewEvent}
-    <div style="display:flex;flex-direction:column;gap:0.6rem;">
-      <div style="display:flex;gap:0.4rem;flex-wrap:wrap;">
-        <span class="cal-badge">{calendarNameForEvent(previewEvent)}</span>
+    <div style="display:flex;flex-direction:column;gap:0.65rem;">
+      <div style="display:flex;gap:0.4rem;flex-wrap:wrap;align-items:center;">
+        {#if previewEvent.approved_for_main}
+          <span class="cal-badge approved-main">{approvedBadgeText(previewEvent)}</span>
+        {:else}
+          <span class="cal-badge">{calendarNameForEvent(previewEvent)}</span>
+        {/if}
         <span class="cal-badge">Read-only</span>
       </div>
+      {#if addedByText(previewEvent)}
+        <div style="font-size:0.86rem;color:var(--text-muted);">
+          <strong>{addedByText(previewEvent)}</strong>
+          {#if previewEvent.approved_for_main && previewEvent.approved_by_name}
+            · Approved by {previewEvent.approved_by_name}
+          {/if}
+        </div>
+      {/if}
       <div style="font-size:0.9rem;">
         {formatDateHeading(new Date(previewEvent.start_at), tz)} ·
         {previewEvent.all_day
@@ -620,8 +719,30 @@
           {previewEvent.description}
         </p>
       {/if}
-      <div style="display:flex;justify-content:flex-end;margin-top:0.25rem;">
-        <button type="button" class="mwap-btn" onclick={() => (previewEvent = null)}>Close</button>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;margin-top:0.25rem;">
+        {#if calendarStore.isAdmin && previewEvent.calendar_id && previewEvent.calendar_id !== 'main'}
+          {#if previewEvent.approved_for_main}
+            <button
+              type="button"
+              class="mwap-btn"
+              style="color:var(--danger);"
+              disabled={approvingMain}
+              onclick={() => previewEvent && toggleApproveForMain(previewEvent, false)}
+            >
+              {approvingMain ? 'Updating…' : 'Remove from Main'}
+            </button>
+          {:else}
+            <button
+              type="button"
+              class="mwap-btn mwap-btn-primary"
+              disabled={approvingMain}
+              onclick={() => previewEvent && toggleApproveForMain(previewEvent, true)}
+            >
+              {approvingMain ? 'Approving…' : 'Approve for Main Calendar'}
+            </button>
+          {/if}
+        {/if}
+        <button type="button" class="mwap-btn" style="margin-left:auto;" onclick={() => (previewEvent = null)}>Close</button>
       </div>
     </div>
   {/if}
@@ -797,6 +918,28 @@
     gap: 0.35rem;
     font-size: 0.75rem;
     color: var(--text-muted);
+  }
+  .ev-provenance {
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+    font-size: 0.72rem;
+    color: var(--text-muted);
+    margin-top: 0.15rem;
+  }
+  .provenance-banner {
+    border: 1px solid var(--border);
+    border-radius: var(--r-md);
+    background: var(--surface-2);
+    padding: 0.6rem 0.75rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+  }
+  :global(.cal-badge.approved-main) {
+    background: var(--accent-soft);
+    color: var(--accent);
+    border: 1px solid var(--accent);
   }
   .ev-loc,
   .empty-note {

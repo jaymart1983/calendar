@@ -255,24 +255,40 @@ func (s *PostgresStore) CreateEvent(ctx context.Context, ev *Event) (*Event, err
 	if tz == "" {
 		tz = "America/Chicago"
 	}
+	createdByUserID := ev.CreatedByUserID
+	if createdByUserID == "" {
+		createdByUserID = ev.CreatedBy
+	}
+	createdBy := ev.CreatedBy
+	if createdBy == "" {
+		createdBy = createdByUserID
+	}
 	var out Event
 	var rawMeta []byte
 	err := s.pool.QueryRow(ctx, `
 		INSERT INTO calendar.events (
 			id, calendar_id, title, description, location, start_at, end_at, all_day, timezone, rrule,
 			source, visibility, share_visibility, external_id, external_etag, external_calendar_id, ics_feed_id,
-			owner_user_id, created_by, status, metadata
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
+			owner_user_id, created_by, created_by_user_id, created_by_name, created_by_email,
+			approved_for_main, approved_by_user_id, approved_by_name, approved_at, main_google_event_id,
+			status, metadata
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29)
 		RETURNING id, calendar_id, title, description, location, start_at, end_at, all_day, timezone, rrule,
 		          source, visibility, share_visibility, external_id, external_etag, external_calendar_id, ics_feed_id,
-		          owner_user_id, created_by, status, metadata, created_at, updated_at
+		          owner_user_id, created_by, created_by_user_id, created_by_name, created_by_email,
+		          approved_for_main, approved_by_user_id, approved_by_name, approved_at, main_google_event_id,
+		          status, metadata, created_at, updated_at
 	`, id, calID, ev.Title, ev.Description, ev.Location, ev.StartAt.UTC(), ev.EndAt.UTC(), ev.AllDay, tz, ev.RRule,
 		source, vis, shareVis, ev.ExternalID, ev.ExternalETag, ev.ExternalCalendarID, ev.ICSFeedID,
-		ev.OwnerUserID, ev.CreatedBy, status, metaBytes,
+		ev.OwnerUserID, createdBy, createdByUserID, ev.CreatedByName, ev.CreatedByEmail,
+		ev.ApprovedForMain, ev.ApprovedByUserID, ev.ApprovedByName, ev.ApprovedAt, ev.MainGoogleEventID,
+		status, metaBytes,
 	).Scan(
 		&out.ID, &out.CalendarID, &out.Title, &out.Description, &out.Location, &out.StartAt, &out.EndAt, &out.AllDay, &out.Timezone, &out.RRule,
 		&out.Source, &out.Visibility, &out.ShareVisibility, &out.ExternalID, &out.ExternalETag, &out.ExternalCalendarID, &out.ICSFeedID,
-		&out.OwnerUserID, &out.CreatedBy, &out.Status, &rawMeta, &out.CreatedAt, &out.UpdatedAt,
+		&out.OwnerUserID, &out.CreatedBy, &out.CreatedByUserID, &out.CreatedByName, &out.CreatedByEmail,
+		&out.ApprovedForMain, &out.ApprovedByUserID, &out.ApprovedByName, &out.ApprovedAt, &out.MainGoogleEventID,
+		&out.Status, &rawMeta, &out.CreatedAt, &out.UpdatedAt,
 	)
 	if err != nil {
 		return nil, err
@@ -300,18 +316,24 @@ func (s *PostgresStore) UpdateEvent(ctx context.Context, ev *Event) (*Event, err
 		UPDATE calendar.events SET
 			calendar_id=$2, title=$3, description=$4, location=$5, start_at=$6, end_at=$7, all_day=$8, timezone=$9, rrule=$10,
 			source=$11, visibility=$12, share_visibility=$13, external_id=$14, external_etag=$15, external_calendar_id=$16, ics_feed_id=$17,
-			status=$18, metadata=$19, updated_at=NOW()
+			approved_for_main=$18, approved_by_user_id=$19, approved_by_name=$20, approved_at=$21, main_google_event_id=$22,
+			status=$23, metadata=$24, updated_at=NOW()
 		WHERE id=$1
 		RETURNING id, calendar_id, title, description, location, start_at, end_at, all_day, timezone, rrule,
 		          source, visibility, share_visibility, external_id, external_etag, external_calendar_id, ics_feed_id,
-		          owner_user_id, created_by, status, metadata, created_at, updated_at
+		          owner_user_id, created_by, created_by_user_id, created_by_name, created_by_email,
+		          approved_for_main, approved_by_user_id, approved_by_name, approved_at, main_google_event_id,
+		          status, metadata, created_at, updated_at
 	`, ev.ID, calID, ev.Title, ev.Description, ev.Location, ev.StartAt.UTC(), ev.EndAt.UTC(), ev.AllDay, ev.Timezone, ev.RRule,
 		ev.Source, ev.Visibility, shareVis, ev.ExternalID, ev.ExternalETag, ev.ExternalCalendarID, ev.ICSFeedID,
+		ev.ApprovedForMain, ev.ApprovedByUserID, ev.ApprovedByName, ev.ApprovedAt, ev.MainGoogleEventID,
 		ev.Status, metaBytes,
 	).Scan(
 		&out.ID, &out.CalendarID, &out.Title, &out.Description, &out.Location, &out.StartAt, &out.EndAt, &out.AllDay, &out.Timezone, &out.RRule,
 		&out.Source, &out.Visibility, &out.ShareVisibility, &out.ExternalID, &out.ExternalETag, &out.ExternalCalendarID, &out.ICSFeedID,
-		&out.OwnerUserID, &out.CreatedBy, &out.Status, &rawMeta, &out.CreatedAt, &out.UpdatedAt,
+		&out.OwnerUserID, &out.CreatedBy, &out.CreatedByUserID, &out.CreatedByName, &out.CreatedByEmail,
+		&out.ApprovedForMain, &out.ApprovedByUserID, &out.ApprovedByName, &out.ApprovedAt, &out.MainGoogleEventID,
+		&out.Status, &rawMeta, &out.CreatedAt, &out.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -329,12 +351,16 @@ func (s *PostgresStore) GetEvent(ctx context.Context, id string) (*Event, error)
 	err := s.pool.QueryRow(ctx, `
 		SELECT id, calendar_id, title, description, location, start_at, end_at, all_day, timezone, rrule,
 		       source, visibility, share_visibility, external_id, external_etag, external_calendar_id, ics_feed_id,
-		       owner_user_id, created_by, status, metadata, created_at, updated_at
+		       owner_user_id, created_by, created_by_user_id, created_by_name, created_by_email,
+		       approved_for_main, approved_by_user_id, approved_by_name, approved_at, main_google_event_id,
+		       status, metadata, created_at, updated_at
 		FROM calendar.events WHERE id=$1
 	`, id).Scan(
 		&out.ID, &out.CalendarID, &out.Title, &out.Description, &out.Location, &out.StartAt, &out.EndAt, &out.AllDay, &out.Timezone, &out.RRule,
 		&out.Source, &out.Visibility, &out.ShareVisibility, &out.ExternalID, &out.ExternalETag, &out.ExternalCalendarID, &out.ICSFeedID,
-		&out.OwnerUserID, &out.CreatedBy, &out.Status, &rawMeta, &out.CreatedAt, &out.UpdatedAt,
+		&out.OwnerUserID, &out.CreatedBy, &out.CreatedByUserID, &out.CreatedByName, &out.CreatedByEmail,
+		&out.ApprovedForMain, &out.ApprovedByUserID, &out.ApprovedByName, &out.ApprovedAt, &out.MainGoogleEventID,
+		&out.Status, &rawMeta, &out.CreatedAt, &out.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -352,14 +378,18 @@ func (s *PostgresStore) GetEventByExternalID(ctx context.Context, calendarID, ex
 	err := s.pool.QueryRow(ctx, `
 		SELECT id, calendar_id, title, description, location, start_at, end_at, all_day, timezone, rrule,
 		       source, visibility, share_visibility, external_id, external_etag, external_calendar_id, ics_feed_id,
-		       owner_user_id, created_by, status, metadata, created_at, updated_at
+		       owner_user_id, created_by, created_by_user_id, created_by_name, created_by_email,
+		       approved_for_main, approved_by_user_id, approved_by_name, approved_at, main_google_event_id,
+		       status, metadata, created_at, updated_at
 		FROM calendar.events
-		WHERE external_id = $1 AND ($2 = '' OR external_calendar_id = $2)
+		WHERE (external_id = $1 OR main_google_event_id = $1) AND ($2 = '' OR external_calendar_id = $2)
 		LIMIT 1
 	`, externalID, calendarID).Scan(
 		&out.ID, &out.CalendarID, &out.Title, &out.Description, &out.Location, &out.StartAt, &out.EndAt, &out.AllDay, &out.Timezone, &out.RRule,
 		&out.Source, &out.Visibility, &out.ShareVisibility, &out.ExternalID, &out.ExternalETag, &out.ExternalCalendarID, &out.ICSFeedID,
-		&out.OwnerUserID, &out.CreatedBy, &out.Status, &rawMeta, &out.CreatedAt, &out.UpdatedAt,
+		&out.OwnerUserID, &out.CreatedBy, &out.CreatedByUserID, &out.CreatedByName, &out.CreatedByEmail,
+		&out.ApprovedForMain, &out.ApprovedByUserID, &out.ApprovedByName, &out.ApprovedAt, &out.MainGoogleEventID,
+		&out.Status, &rawMeta, &out.CreatedAt, &out.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -375,15 +405,17 @@ func (s *PostgresStore) ListEvents(ctx context.Context, filter EventFilter) ([]E
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, calendar_id, title, description, location, start_at, end_at, all_day, timezone, rrule,
 		       source, visibility, share_visibility, external_id, external_etag, external_calendar_id, ics_feed_id,
-		       owner_user_id, created_by, status, metadata, created_at, updated_at
+		       owner_user_id, created_by, created_by_user_id, created_by_name, created_by_email,
+		       approved_for_main, approved_by_user_id, approved_by_name, approved_at, main_google_event_id,
+		       status, metadata, created_at, updated_at
 		FROM calendar.events
 		WHERE ($1::bool OR status <> 'cancelled')
-		  AND ($2 = '' OR calendar_id = $2)
+		  AND ($2 = '' OR calendar_id = $2 OR ($7::bool AND $2 = 'main' AND approved_for_main = TRUE))
 		  AND ($3 = '' OR source = $3)
 		  AND ($4 = '' OR ics_feed_id = $4)
 		  AND (rrule <> '' OR (($5::timestamptz IS NULL OR end_at >= $5) AND ($6::timestamptz IS NULL OR start_at < $6)))
 		ORDER BY start_at ASC
-	`, filter.IncludeCancelled, filter.CalendarID, filter.Source, filter.ICSFeedID, nullTime(filter.Start), nullTime(filter.End))
+	`, filter.IncludeCancelled, filter.CalendarID, filter.Source, filter.ICSFeedID, nullTime(filter.Start), nullTime(filter.End), filter.IncludeApprovedMain)
 	if err != nil {
 		return nil, err
 	}
@@ -395,7 +427,9 @@ func (s *PostgresStore) ListEvents(ctx context.Context, filter EventFilter) ([]E
 		if err := rows.Scan(
 			&ev.ID, &ev.CalendarID, &ev.Title, &ev.Description, &ev.Location, &ev.StartAt, &ev.EndAt, &ev.AllDay, &ev.Timezone, &ev.RRule,
 			&ev.Source, &ev.Visibility, &ev.ShareVisibility, &ev.ExternalID, &ev.ExternalETag, &ev.ExternalCalendarID, &ev.ICSFeedID,
-			&ev.OwnerUserID, &ev.CreatedBy, &ev.Status, &rawMeta, &ev.CreatedAt, &ev.UpdatedAt,
+			&ev.OwnerUserID, &ev.CreatedBy, &ev.CreatedByUserID, &ev.CreatedByName, &ev.CreatedByEmail,
+			&ev.ApprovedForMain, &ev.ApprovedByUserID, &ev.ApprovedByName, &ev.ApprovedAt, &ev.MainGoogleEventID,
+			&ev.Status, &rawMeta, &ev.CreatedAt, &ev.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -422,40 +456,62 @@ func (s *PostgresStore) DeleteEventsByICSFeed(ctx context.Context, feedID string
 }
 
 func (s *PostgresStore) UpsertGoogleIntegration(ctx context.Context, g *GoogleIntegration) (*GoogleIntegration, error) {
-	id := g.ID
+	email := strings.ToLower(strings.TrimSpace(g.GoogleEmail))
+	id := strings.TrimSpace(g.ID)
+	if id == "" && email != "" {
+		// Look up existing row by LOWER(google_email) so reconnects update the same row cleanly.
+		_ = s.pool.QueryRow(ctx, `SELECT id FROM calendar.google_integrations WHERE LOWER(google_email) = $1 LIMIT 1`, email).Scan(&id)
+	}
 	if id == "" {
 		id = newID("gint")
+	}
+	scrapeGmail := g.ScrapeGmail
+	gmailEnabled := g.GmailEnabled
+	if scrapeGmail != gmailEnabled {
+		if !scrapeGmail && gmailEnabled && g.ID == "" {
+			scrapeGmail = true
+		} else {
+			gmailEnabled = scrapeGmail
+		}
 	}
 	var out GoogleIntegration
 	err := s.pool.QueryRow(ctx, `
 		INSERT INTO calendar.google_integrations (
 			id, user_id, google_email, encrypted_refresh_token, encrypted_access_token, token_expiry,
-			selected_calendar_id, selected_calendar_name, sync_token, gmail_enabled, gmail_last_checked_at,
-			last_sync_at, last_error
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-		ON CONFLICT (user_id) DO UPDATE SET
-			google_email = EXCLUDED.google_email,
+			selected_calendar_id, selected_calendar_name, sync_token,
+			sync_calendar, scrape_gmail, gmail_enabled, needs_reconnect,
+			gmail_last_checked_at, last_sync_at, last_error
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+		ON CONFLICT (id) DO UPDATE SET
+			user_id = EXCLUDED.user_id,
+			google_email = CASE WHEN EXCLUDED.google_email <> '' THEN EXCLUDED.google_email ELSE calendar.google_integrations.google_email END,
 			encrypted_refresh_token = CASE WHEN EXCLUDED.encrypted_refresh_token <> '' THEN EXCLUDED.encrypted_refresh_token ELSE calendar.google_integrations.encrypted_refresh_token END,
 			encrypted_access_token = EXCLUDED.encrypted_access_token,
 			token_expiry = EXCLUDED.token_expiry,
 			selected_calendar_id = EXCLUDED.selected_calendar_id,
 			selected_calendar_name = EXCLUDED.selected_calendar_name,
 			sync_token = EXCLUDED.sync_token,
+			sync_calendar = EXCLUDED.sync_calendar,
+			scrape_gmail = EXCLUDED.scrape_gmail,
 			gmail_enabled = EXCLUDED.gmail_enabled,
+			needs_reconnect = EXCLUDED.needs_reconnect,
 			gmail_last_checked_at = EXCLUDED.gmail_last_checked_at,
 			last_sync_at = EXCLUDED.last_sync_at,
 			last_error = EXCLUDED.last_error,
 			updated_at = NOW()
 		RETURNING id, user_id, google_email, encrypted_refresh_token, encrypted_access_token, token_expiry,
-		          selected_calendar_id, selected_calendar_name, sync_token, gmail_enabled, gmail_last_checked_at,
-		          last_sync_at, last_error, created_at, updated_at
-	`, id, g.UserID, g.GoogleEmail, g.EncryptedRefreshToken, g.EncryptedAccessToken, g.TokenExpiry,
-		g.SelectedCalendarID, g.SelectedCalendarName, g.SyncToken, g.GmailEnabled, g.GmailLastCheckedAt,
-		g.LastSyncAt, g.LastError,
+		          selected_calendar_id, selected_calendar_name, sync_token,
+		          sync_calendar, scrape_gmail, gmail_enabled, needs_reconnect,
+		          gmail_last_checked_at, last_sync_at, last_error, created_at, updated_at
+	`, id, g.UserID, email, g.EncryptedRefreshToken, g.EncryptedAccessToken, g.TokenExpiry,
+		g.SelectedCalendarID, g.SelectedCalendarName, g.SyncToken,
+		g.SyncCalendar, scrapeGmail, gmailEnabled, g.NeedsReconnect,
+		g.GmailLastCheckedAt, g.LastSyncAt, g.LastError,
 	).Scan(
 		&out.ID, &out.UserID, &out.GoogleEmail, &out.EncryptedRefreshToken, &out.EncryptedAccessToken, &out.TokenExpiry,
-		&out.SelectedCalendarID, &out.SelectedCalendarName, &out.SyncToken, &out.GmailEnabled, &out.GmailLastCheckedAt,
-		&out.LastSyncAt, &out.LastError, &out.CreatedAt, &out.UpdatedAt,
+		&out.SelectedCalendarID, &out.SelectedCalendarName, &out.SyncToken,
+		&out.SyncCalendar, &out.ScrapeGmail, &out.GmailEnabled, &out.NeedsReconnect,
+		&out.GmailLastCheckedAt, &out.LastSyncAt, &out.LastError, &out.CreatedAt, &out.UpdatedAt,
 	)
 	if err != nil {
 		return nil, err
@@ -463,17 +519,19 @@ func (s *PostgresStore) UpsertGoogleIntegration(ctx context.Context, g *GoogleIn
 	return &out, nil
 }
 
-func (s *PostgresStore) GetActiveGoogleIntegration(ctx context.Context) (*GoogleIntegration, error) {
+func (s *PostgresStore) GetGoogleIntegration(ctx context.Context, id string) (*GoogleIntegration, error) {
 	var out GoogleIntegration
 	err := s.pool.QueryRow(ctx, `
 		SELECT id, user_id, google_email, encrypted_refresh_token, encrypted_access_token, token_expiry,
-		       selected_calendar_id, selected_calendar_name, sync_token, gmail_enabled, gmail_last_checked_at,
-		       last_sync_at, last_error, created_at, updated_at
-		FROM calendar.google_integrations ORDER BY updated_at DESC LIMIT 1
-	`).Scan(
+		       selected_calendar_id, selected_calendar_name, sync_token,
+		       sync_calendar, scrape_gmail, gmail_enabled, needs_reconnect,
+		       gmail_last_checked_at, last_sync_at, last_error, created_at, updated_at
+		FROM calendar.google_integrations WHERE id = $1
+	`, id).Scan(
 		&out.ID, &out.UserID, &out.GoogleEmail, &out.EncryptedRefreshToken, &out.EncryptedAccessToken, &out.TokenExpiry,
-		&out.SelectedCalendarID, &out.SelectedCalendarName, &out.SyncToken, &out.GmailEnabled, &out.GmailLastCheckedAt,
-		&out.LastSyncAt, &out.LastError, &out.CreatedAt, &out.UpdatedAt,
+		&out.SelectedCalendarID, &out.SelectedCalendarName, &out.SyncToken,
+		&out.SyncCalendar, &out.ScrapeGmail, &out.GmailEnabled, &out.NeedsReconnect,
+		&out.GmailLastCheckedAt, &out.LastSyncAt, &out.LastError, &out.CreatedAt, &out.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -484,12 +542,66 @@ func (s *PostgresStore) GetActiveGoogleIntegration(ctx context.Context) (*Google
 	return &out, nil
 }
 
-func (s *PostgresStore) DeleteGoogleIntegration(ctx context.Context, userID string) error {
-	if userID == "" {
+func (s *PostgresStore) ListGoogleIntegrations(ctx context.Context) ([]GoogleIntegration, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, user_id, google_email, encrypted_refresh_token, encrypted_access_token, token_expiry,
+		       selected_calendar_id, selected_calendar_name, sync_token,
+		       sync_calendar, scrape_gmail, gmail_enabled, needs_reconnect,
+		       gmail_last_checked_at, last_sync_at, last_error, created_at, updated_at
+		FROM calendar.google_integrations
+		ORDER BY sync_calendar DESC, created_at ASC, google_email ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []GoogleIntegration
+	for rows.Next() {
+		var g GoogleIntegration
+		if err := rows.Scan(
+			&g.ID, &g.UserID, &g.GoogleEmail, &g.EncryptedRefreshToken, &g.EncryptedAccessToken, &g.TokenExpiry,
+			&g.SelectedCalendarID, &g.SelectedCalendarName, &g.SyncToken,
+			&g.SyncCalendar, &g.ScrapeGmail, &g.GmailEnabled, &g.NeedsReconnect,
+			&g.GmailLastCheckedAt, &g.LastSyncAt, &g.LastError, &g.CreatedAt, &g.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) GetActiveGoogleIntegration(ctx context.Context) (*GoogleIntegration, error) {
+	var out GoogleIntegration
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, user_id, google_email, encrypted_refresh_token, encrypted_access_token, token_expiry,
+		       selected_calendar_id, selected_calendar_name, sync_token,
+		       sync_calendar, scrape_gmail, gmail_enabled, needs_reconnect,
+		       gmail_last_checked_at, last_sync_at, last_error, created_at, updated_at
+		FROM calendar.google_integrations
+		ORDER BY sync_calendar DESC, updated_at DESC
+		LIMIT 1
+	`).Scan(
+		&out.ID, &out.UserID, &out.GoogleEmail, &out.EncryptedRefreshToken, &out.EncryptedAccessToken, &out.TokenExpiry,
+		&out.SelectedCalendarID, &out.SelectedCalendarName, &out.SyncToken,
+		&out.SyncCalendar, &out.ScrapeGmail, &out.GmailEnabled, &out.NeedsReconnect,
+		&out.GmailLastCheckedAt, &out.LastSyncAt, &out.LastError, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (s *PostgresStore) DeleteGoogleIntegration(ctx context.Context, idOrUserID string) error {
+	if idOrUserID == "" {
 		_, err := s.pool.Exec(ctx, `DELETE FROM calendar.google_integrations`)
 		return err
 	}
-	_, err := s.pool.Exec(ctx, `DELETE FROM calendar.google_integrations WHERE user_id=$1`, userID)
+	_, err := s.pool.Exec(ctx, `DELETE FROM calendar.google_integrations WHERE id=$1 OR user_id=$1 OR LOWER(google_email)=LOWER($1)`, idOrUserID)
 	return err
 }
 

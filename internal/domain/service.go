@@ -142,7 +142,9 @@ func (s *Service) Register(mux *http.ServeMux, mcpSrv *mcp.Server) {
 		mux.Handle("POST /api/calendar/events", s.requireProfile(http.HandlerFunc(s.handleCreateEvent)))
 		mux.Handle("GET /api/calendar/events/{id}", s.requireProfile(http.HandlerFunc(s.handleGetEvent)))
 		mux.Handle("PATCH /api/calendar/events/{id}", s.requireProfile(http.HandlerFunc(s.handleUpdateEvent)))
+		mux.Handle("PUT /api/calendar/events/{id}", s.requireProfile(http.HandlerFunc(s.handleUpdateEvent)))
 		mux.Handle("DELETE /api/calendar/events/{id}", s.requireProfile(http.HandlerFunc(s.handleDeleteEvent)))
+		mux.Handle("POST /api/calendar/events/{id}/approve-main", s.requireAdmin(http.HandlerFunc(s.handleApproveEventForMain)))
 		mux.Handle("GET /api/calendar/free-slots", s.requireHousehold(http.HandlerFunc(s.handleFreeSlots)))
 		mux.Handle("GET /api/calendar/triage", s.requireHousehold(http.HandlerFunc(s.handleListTriage)))
 		mux.Handle("POST /api/calendar/triage/{id}/approve", s.requireHousehold(http.HandlerFunc(s.handleApproveTriage)))
@@ -423,16 +425,18 @@ func (s *Service) handleListEvents(w http.ResponseWriter, r *http.Request) {
 
 	if prof.IsHousehold() {
 		raw, err := s.store.ListEvents(r.Context(), EventFilter{
-			CalendarID: calID,
-			Start:      start,
-			End:        end,
-			Source:     source,
+			CalendarID:          calID,
+			IncludeApprovedMain: calID == MainCalendarID,
+			Start:               start,
+			End:                 end,
+			Source:              source,
 		})
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "list_events_failed"})
 			return
 		}
 		expanded := ExpandEventsInRange(raw, start, end)
+		s.enrichEventsProvenance(r.Context(), expanded)
 		for i := range expanded {
 			if expanded[i].CalendarID == "" {
 				expanded[i].CalendarID = MainCalendarID
@@ -468,6 +472,7 @@ func (s *Service) handleListEvents(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var combined []Event
+	ownEventIDs := make(map[string]struct{})
 	// 1. Collaborator's own separate calendar (full details, writable).
 	if calID == "" || calID == ownCal.ID {
 		ownRaw, err := s.store.ListEvents(r.Context(), EventFilter{
@@ -481,9 +486,11 @@ func (s *Service) handleListEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		ownExpanded := ExpandEventsInRange(ownRaw, start, end)
+		s.enrichEventsProvenance(r.Context(), ownExpanded)
 		for i := range ownExpanded {
 			ownExpanded[i].ReadOnly = false
 			ownExpanded[i].EffectiveVisibility = AccessFullDetails
+			ownEventIDs[ownExpanded[i].ID] = struct{}{}
 			combined = append(combined, ownExpanded[i])
 		}
 	}
@@ -491,17 +498,30 @@ func (s *Service) handleListEvents(w http.ResponseWriter, r *http.Request) {
 	// 2. Main Shared Calendar (read-only, strictly sanitized server-side per access + share_visibility).
 	if (calID == "" || calID == MainCalendarID) && access != AccessNone {
 		mainRaw, err := s.store.ListEvents(r.Context(), EventFilter{
-			CalendarID: MainCalendarID,
-			Start:      start,
-			End:        end,
-			Source:     source,
+			CalendarID:          MainCalendarID,
+			IncludeApprovedMain: true,
+			Start:               start,
+			End:                 end,
+			Source:              source,
 		})
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "list_events_failed"})
 			return
 		}
 		mainExpanded := ExpandEventsInRange(mainRaw, start, end)
+		s.enrichEventsProvenance(r.Context(), mainExpanded)
 		for _, ev := range mainExpanded {
+			// Avoid returning duplicate copies of the collaborator's own approved events.
+			if _, dup := ownEventIDs[ev.ID]; dup {
+				continue
+			}
+			// If explicitly querying calendar_id=main and it's the collaborator's own approved event, return full details.
+			if ev.CalendarID == ownCal.ID && ev.OwnerUserID == prof.UserID {
+				ev.ReadOnly = false
+				ev.EffectiveVisibility = AccessFullDetails
+				combined = append(combined, ev)
+				continue
+			}
 			if sanitized, visible := SanitizeEventForCollaborator(ev, access); visible {
 				combined = append(combined, sanitized)
 			}
@@ -527,7 +547,9 @@ func (s *Service) handleGetEvent(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "get_event_failed"})
 		return
 	}
+	s.enrichEventProvenance(r.Context(), ev)
 	if prof.IsHousehold() {
+		ev.ReadOnly = ev.CalendarID != MainCalendarID && ev.CalendarID != ""
 		writeJSON(w, http.StatusOK, map[string]any{"event": ev})
 		return
 	}
@@ -541,7 +563,7 @@ func (s *Service) handleGetEvent(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"event": ev})
 		return
 	}
-	if ev.CalendarID == MainCalendarID || ev.CalendarID == "" {
+	if ev.CalendarID == MainCalendarID || ev.CalendarID == "" || ev.ApprovedForMain {
 		if sanitized, ok := SanitizeEventForCollaborator(*ev, prof.MainCalendarAccess); ok {
 			writeJSON(w, http.StatusOK, map[string]any{"event": sanitized})
 			return
@@ -640,8 +662,9 @@ func (s *Service) createCollaboratorEvent(ctx context.Context, prof *Profile, re
 	if req.Source == SourceAIScreenshot {
 		src = SourceAIScreenshot
 	}
-	// Saved strictly to collaborator's own calendar — NEVER pushed to shared Google Calendar!
-	return s.store.CreateEvent(ctx, &Event{
+	// Saved strictly to collaborator's own calendar with approved_for_main=false —
+	// NEVER pushed to shared Google Calendar until a household admin explicitly approves it.
+	created, err := s.store.CreateEvent(ctx, &Event{
 		CalendarID:      ownCal.ID,
 		Title:           title,
 		Description:     strings.TrimSpace(req.Description),
@@ -656,9 +679,18 @@ func (s *Service) createCollaboratorEvent(ctx context.Context, prof *Profile, re
 		ShareVisibility: ShareVisibilityFullDetails,
 		OwnerUserID:     prof.UserID,
 		CreatedBy:       prof.UserID,
+		CreatedByUserID: prof.UserID,
+		CreatedByName:   profileDisplayName(prof),
+		CreatedByEmail:  prof.Email,
+		ApprovedForMain: false,
 		Status:          EventStatusConfirmed,
 		Metadata:        req.Metadata,
 	})
+	if err != nil {
+		return nil, err
+	}
+	s.enrichEventProvenance(ctx, created)
+	return created, nil
 }
 
 func (s *Service) createHouseholdEvent(ctx context.Context, prof *Profile, req eventWriteRequest) (*Event, error) {
@@ -705,8 +737,12 @@ func (s *Service) createHouseholdEvent(ctx context.Context, prof *Profile, req e
 		}
 	}
 	ownerID := ""
+	creatorName := ""
+	creatorEmail := ""
 	if prof != nil {
 		ownerID = prof.UserID
+		creatorName = profileDisplayName(prof)
+		creatorEmail = prof.Email
 	}
 	created, err := s.store.CreateEvent(ctx, &Event{
 		CalendarID:      MainCalendarID,
@@ -723,6 +759,9 @@ func (s *Service) createHouseholdEvent(ctx context.Context, prof *Profile, req e
 		ShareVisibility: shareVis,
 		OwnerUserID:     ownerID,
 		CreatedBy:       ownerID,
+		CreatedByUserID: ownerID,
+		CreatedByName:   creatorName,
+		CreatedByEmail:  creatorEmail,
 		Status:          EventStatusConfirmed,
 		Metadata:        req.Metadata,
 	})
@@ -734,6 +773,7 @@ func (s *Service) createHouseholdEvent(ctx context.Context, prof *Profile, req e
 			s.logger.Warn("google calendar push failed after create", "event_id", created.ID, "err", err)
 		}
 	}
+	s.enrichEventProvenance(ctx, created)
 	s.broadcastEvent("calendar.event.created", created.ID)
 	return created, nil
 }
@@ -819,19 +859,87 @@ func (s *Service) handleUpdateEvent(w http.ResponseWriter, r *http.Request) {
 		}
 		existing.RRule = rr
 	}
+	// CRITICAL RULE: Editing an existing event preserves approved_for_main, approved_by_*,
+	// approved_at, main_google_event_id, and original creator provenance (no re-approval required).
 	updated, err := s.store.UpdateEvent(r.Context(), existing)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "update_event_failed"})
 		return
 	}
-	if s.pushEventHook != nil && (updated.CalendarID == "" || updated.CalendarID == MainCalendarID) {
+	onMain := updated.CalendarID == "" || updated.CalendarID == MainCalendarID || updated.ApprovedForMain
+	if s.pushEventHook != nil && onMain {
 		if err := s.pushEventHook(r.Context(), updated); err != nil {
 			s.logger.Warn("google calendar push failed after update", "event_id", updated.ID, "err", err)
 		}
 	}
-	if updated.CalendarID == "" || updated.CalendarID == MainCalendarID {
+	if onMain {
 		s.broadcastEvent("calendar.event.updated", updated.ID)
 	}
+	s.enrichEventProvenance(r.Context(), updated)
+	writeJSON(w, http.StatusOK, map[string]any{"event": updated})
+}
+
+func (s *Service) handleApproveEventForMain(w http.ResponseWriter, r *http.Request) {
+	prof, _ := profileFromContext(r.Context())
+	id := strings.TrimSpace(r.PathValue("id"))
+	existing, err := s.store.GetEvent(r.Context(), id)
+	if errors.Is(err, ErrNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "event_not_found"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "get_event_failed"})
+		return
+	}
+
+	var req struct {
+		Approved bool `json:"approved"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
+		return
+	}
+
+	if req.Approved {
+		now := s.nowFn()
+		existing.ApprovedForMain = true
+		existing.ApprovedByUserID = prof.UserID
+		existing.ApprovedByName = profileDisplayName(prof)
+		existing.ApprovedAt = &now
+		updated, err := s.store.UpdateEvent(r.Context(), existing)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "approve_main_failed"})
+			return
+		}
+		if s.pushEventHook != nil {
+			if err := s.pushEventHook(r.Context(), updated); err != nil {
+				s.logger.Warn("google calendar push failed after approve-main", "event_id", updated.ID, "err", err)
+			}
+		}
+		s.broadcastEvent("calendar.event.updated", updated.ID)
+		s.enrichEventProvenance(r.Context(), updated)
+		writeJSON(w, http.StatusOK, map[string]any{"event": updated})
+		return
+	}
+
+	// Removing from Main Shared Calendar: delete linked Google Calendar copy if present, keep collaborator event intact.
+	if existing.MainGoogleEventID != "" && s.deleteEventHook != nil {
+		if err := s.deleteEventHook(r.Context(), existing); err != nil {
+			s.logger.Warn("google calendar delete failed after unapprove-main", "event_id", existing.ID, "err", err)
+		}
+	}
+	existing.ApprovedForMain = false
+	existing.ApprovedByUserID = ""
+	existing.ApprovedByName = ""
+	existing.ApprovedAt = nil
+	existing.MainGoogleEventID = ""
+	updated, err := s.store.UpdateEvent(r.Context(), existing)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "unapprove_main_failed"})
+		return
+	}
+	s.broadcastEvent("calendar.event.updated", updated.ID)
+	s.enrichEventProvenance(r.Context(), updated)
 	writeJSON(w, http.StatusOK, map[string]any{"event": updated})
 }
 
@@ -861,15 +969,119 @@ func (s *Service) handleDeleteEvent(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "delete_event_failed"})
 		return
 	}
-	if s.deleteEventHook != nil && existing.ExternalID != "" && (existing.CalendarID == "" || existing.CalendarID == MainCalendarID) {
+	onMain := existing.CalendarID == "" || existing.CalendarID == MainCalendarID || existing.ApprovedForMain
+	if s.deleteEventHook != nil && (existing.ExternalID != "" || existing.MainGoogleEventID != "") && onMain {
 		if err := s.deleteEventHook(r.Context(), existing); err != nil {
 			s.logger.Warn("google calendar delete failed", "event_id", existing.ID, "err", err)
 		}
 	}
-	if existing.CalendarID == "" || existing.CalendarID == MainCalendarID {
+	if onMain {
 		s.broadcastEvent("calendar.event.deleted", id)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func profileDisplayName(p *Profile) string {
+	if p == nil {
+		return ""
+	}
+	if name := strings.TrimSpace(p.DisplayName); name != "" {
+		return name
+	}
+	return strings.TrimSpace(p.Email)
+}
+
+func (s *Service) enrichEventProvenance(ctx context.Context, ev *Event) {
+	if ev == nil {
+		return
+	}
+	slice := []Event{*ev}
+	s.enrichEventsProvenance(ctx, slice)
+	*ev = slice[0]
+}
+
+func (s *Service) enrichEventsProvenance(ctx context.Context, events []Event) {
+	if len(events) == 0 {
+		return
+	}
+	calNames := map[string]string{MainCalendarID: "Main Shared Calendar"}
+	if cals, err := s.store.ListCalendars(ctx); err == nil {
+		for _, c := range cals {
+			if c.ID != "" && c.Name != "" {
+				calNames[c.ID] = c.Name
+			}
+		}
+	}
+	profByID := map[string]Profile{}
+	if profs, err := s.store.ListProfiles(ctx, ""); err == nil {
+		for _, p := range profs {
+			profByID[p.UserID] = p
+		}
+	}
+	for i := range events {
+		calID := events[i].CalendarID
+		if calID == "" {
+			calID = MainCalendarID
+			events[i].CalendarID = MainCalendarID
+		}
+		if name, ok := calNames[calID]; ok {
+			events[i].SourceCalendarName = name
+		} else if calID == MainCalendarID {
+			events[i].SourceCalendarName = "Main Shared Calendar"
+		} else {
+			events[i].SourceCalendarName = "Collaborator Calendar"
+		}
+		events[i].OnMainCalendar = calID == MainCalendarID || events[i].ApprovedForMain
+
+		uid := events[i].CreatedByUserID
+		if uid == "" {
+			uid = events[i].CreatedBy
+		}
+		if uid == "" {
+			uid = events[i].OwnerUserID
+		}
+		if uid != "" {
+			events[i].CreatedByUserID = uid
+		}
+		if events[i].CreatedByName == "" || events[i].CreatedByEmail == "" {
+			if p, ok := profByID[uid]; ok {
+				if events[i].CreatedByName == "" {
+					events[i].CreatedByName = profileDisplayName(&p)
+				}
+				if events[i].CreatedByEmail == "" {
+					events[i].CreatedByEmail = p.Email
+				}
+			} else if strings.HasPrefix(uid, "guest:") {
+				guestEmail := strings.TrimPrefix(uid, "guest:")
+				if events[i].CreatedByEmail == "" {
+					events[i].CreatedByEmail = guestEmail
+				}
+				if events[i].CreatedByName == "" {
+					if gn, ok := events[i].Metadata["guest_name"].(string); ok && strings.TrimSpace(gn) != "" {
+						events[i].CreatedByName = strings.TrimSpace(gn)
+					} else {
+						events[i].CreatedByName = guestEmail
+					}
+				}
+			}
+		}
+		if events[i].CreatedByName == "" {
+			switch events[i].Source {
+			case SourceGoogle:
+				events[i].CreatedByName = "Google Calendar Sync"
+			case SourceM365Busy:
+				if fn, ok := events[i].Metadata["ics_feed_name"].(string); ok && strings.TrimSpace(fn) != "" {
+					events[i].CreatedByName = "ICS Feed (" + strings.TrimSpace(fn) + ")"
+				} else {
+					events[i].CreatedByName = "External ICS Feed"
+				}
+			case SourceBooking:
+				events[i].CreatedByName = "Guest Booking"
+			default:
+				events[i].CreatedByName = "Household"
+			}
+		}
+	}
 }
 
 func (s *Service) handleFreeSlots(w http.ResponseWriter, r *http.Request) {
@@ -892,9 +1104,10 @@ func (s *Service) handleFreeSlots(w http.ResponseWriter, r *http.Request) {
 		tz = prof.Timezone
 	}
 	events, err := s.store.ListEvents(r.Context(), EventFilter{
-		CalendarID: MainCalendarID,
-		Start:      start.Add(-24 * time.Hour),
-		End:        end.Add(24 * time.Hour),
+		CalendarID:          MainCalendarID,
+		IncludeApprovedMain: true,
+		Start:               start.Add(-24 * time.Hour),
+		End:                 end.Add(24 * time.Hour),
 	})
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "free_slots_failed"})
