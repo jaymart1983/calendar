@@ -107,12 +107,17 @@ func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
 		calendars: map[string]*Calendar{
 			MainCalendarID: {
-				ID:        MainCalendarID,
-				Name:      "Main Shared Calendar",
-				Kind:      CalendarKindMain,
-				Color:     "#2563eb",
-				CreatedAt: now,
-				UpdatedAt: now,
+				ID:             MainCalendarID,
+				Name:           "Main Shared Calendar",
+				Kind:           CalendarKindMain,
+				CalendarKind:   CalendarTypeSyncMain,
+				SyncMode:       SyncModeBidirectional,
+				MirrorToGoogle: true,
+				BlocksBooking:  true,
+				PrivacyMode:    PrivacyModeFullTitle,
+				Color:          "#2563eb",
+				CreatedAt:      now,
+				UpdatedAt:      now,
 			},
 		},
 		profiles:     make(map[string]*Profile),
@@ -154,23 +159,33 @@ func (m *MemoryStore) UpsertProfile(_ context.Context, p *Profile) (*Profile, er
 	defer m.mu.Unlock()
 	now := time.Now().UTC()
 	email := strings.ToLower(strings.TrimSpace(p.Email))
-	if email == "" {
+	displayName := strings.TrimSpace(p.DisplayName)
+	if email == "" && displayName == "" && strings.TrimSpace(p.UserID) == "" {
 		return nil, ErrInvalidInput
 	}
 	var existing *Profile
 	if p.UserID != "" {
 		existing = m.profiles[p.UserID]
 	}
-	if existing == nil {
+	if existing == nil && email != "" {
 		for _, cur := range m.profiles {
-			if cur.Email == email {
+			if cur.Email != "" && cur.Email == email {
 				existing = cur
 				break
 			}
 		}
 	}
+	// Enforce unique non-empty email across distinct profiles.
+	if email != "" {
+		for _, cur := range m.profiles {
+			if cur.Email == email && (existing == nil || cur.UserID != existing.UserID) {
+				return nil, ErrConflict
+			}
+		}
+	}
 	cp := *p
 	cp.Email = email
+	cp.Phone = strings.TrimSpace(cp.Phone)
 	if cp.Timezone == "" {
 		cp.Timezone = "America/Chicago"
 	}
@@ -196,6 +211,9 @@ func (m *MemoryStore) UpsertProfile(_ context.Context, p *Profile) (*Profile, er
 		cp.CreatedAt = existing.CreatedAt
 		if cp.InvitedBy == "" {
 			cp.InvitedBy = existing.InvitedBy
+		}
+		if cp.Phone == "" && existing.Phone != "" && p.Phone == "" {
+			cp.Phone = existing.Phone
 		}
 	} else {
 		if cp.UserID == "" {
@@ -224,8 +242,11 @@ func (m *MemoryStore) GetProfileByEmail(_ context.Context, email string) (*Profi
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	want := strings.ToLower(strings.TrimSpace(email))
+	if want == "" {
+		return nil, ErrNotFound
+	}
 	for _, p := range m.profiles {
-		if p.Email == want {
+		if p.Email != "" && p.Email == want {
 			cp := *p
 			return &cp, nil
 		}
@@ -243,7 +264,12 @@ func (m *MemoryStore) ListProfiles(_ context.Context, domainRole string) ([]Prof
 		}
 		out = append(out, *p)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Email < out[j].Email })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].DisplayName != out[j].DisplayName {
+			return strings.ToLower(out[i].DisplayName) < strings.ToLower(out[j].DisplayName)
+		}
+		return out[i].Email < out[j].Email
+	})
 	return out, nil
 }
 
@@ -252,6 +278,12 @@ func (m *MemoryStore) UpsertCalendar(_ context.Context, c *Calendar) (*Calendar,
 	defer m.mu.Unlock()
 	now := time.Now().UTC()
 	cp := *c
+	if cp.OwnerProfileID == "" && cp.OwnerUserID != "" {
+		cp.OwnerProfileID = cp.OwnerUserID
+	}
+	if cp.OwnerUserID == "" && cp.OwnerProfileID != "" {
+		cp.OwnerUserID = cp.OwnerProfileID
+	}
 	if cp.ID == "" {
 		if cp.Kind == CalendarKindMain {
 			cp.ID = MainCalendarID
@@ -261,11 +293,32 @@ func (m *MemoryStore) UpsertCalendar(_ context.Context, c *Calendar) (*Calendar,
 			cp.ID = newID("cal")
 		}
 	}
+	if cp.CalendarKind == "" {
+		if cp.Kind == CalendarKindMain {
+			cp.CalendarKind = CalendarTypeSyncMain
+		} else {
+			cp.CalendarKind = CalendarTypeUserPersonal
+		}
+	}
+	if cp.SyncMode == "" {
+		if cp.Kind == CalendarKindMain {
+			cp.SyncMode = SyncModeBidirectional
+		} else {
+			cp.SyncMode = SyncModeOneWayImport
+		}
+	}
+	if cp.PrivacyMode == "" {
+		cp.PrivacyMode = PrivacyModeFullTitle
+	}
 	if cp.Color == "" {
 		cp.Color = "#9333ea"
 	}
 	if existing, ok := m.calendars[cp.ID]; ok {
 		cp.CreatedAt = existing.CreatedAt
+		if cp.GoogleMirrorCalendarID == "" && existing.GoogleMirrorCalendarID != "" && c.GoogleMirrorCalendarID == "" {
+			cp.GoogleMirrorCalendarID = existing.GoogleMirrorCalendarID
+			cp.GoogleMirrorCalendarName = existing.GoogleMirrorCalendarName
+		}
 	} else {
 		cp.CreatedAt = now
 	}
@@ -533,6 +586,12 @@ func (m *MemoryStore) UpsertGoogleIntegration(_ context.Context, g *GoogleIntegr
 		}
 		cp.CreatedAt = now
 	}
+	if cp.SyncMode == "" {
+		cp.SyncMode = SyncModeBidirectional
+	}
+	if cp.TargetCalendarID == "" {
+		cp.TargetCalendarID = MainCalendarID
+	}
 	// Keep legacy GmailEnabled mirrored with ScrapeGmail.
 	if cp.GmailEnabled != cp.ScrapeGmail {
 		if !cp.ScrapeGmail && cp.GmailEnabled && existing == nil {
@@ -695,6 +754,12 @@ func (m *MemoryStore) CreateICSFeed(_ context.Context, feed *ICSFeed) (*ICSFeed,
 	cp := *feed
 	if cp.ID == "" {
 		cp.ID = newID("ics")
+	}
+	if cp.TargetCalendarID == "" {
+		cp.TargetCalendarID = MainCalendarID
+	}
+	if cp.SyncMode == "" {
+		cp.SyncMode = SyncModeOneWayImport
 	}
 	if cp.PrivacyMode == "" {
 		cp.PrivacyMode = PrivacyModeBusyOnly

@@ -1,8 +1,14 @@
 <script lang="ts">
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
-  import { apiFetch } from '@mwap/ui';
-  import { calendarStore, type GoogleAccountInfo } from '$lib/calendar.svelte';
+  import {
+    calAuthHeaders,
+    calendarStore,
+    calFetch,
+    type CalendarInfo,
+    type GoogleAccountInfo,
+    type PrivacyMode
+  } from '$lib/calendar.svelte';
   import ImportPreview, { type PreviewCandidate } from '$lib/components/ImportPreview.svelte';
 
   type ImportTab = 'screenshot' | 'gmail' | 'external';
@@ -26,8 +32,13 @@
     id: string;
     name: string;
     label: string;
-    privacy_mode: 'busy_only' | 'full_title';
+    owner_profile_id?: string;
+    target_calendar_id: string;
+    sync_mode?: string;
+    privacy_mode: PrivacyMode;
     push_to_google: boolean;
+    mirror_to_google: boolean;
+    blocks_booking: boolean;
     enabled: boolean;
     last_fetched_at?: string;
     last_error?: string;
@@ -57,33 +68,43 @@
   let busyTriageId = $state('');
   let busyAccountId = $state('');
 
-  // --- Tab 3: External Calendars (Shared Google Calendar + ICS Feeds) ---
+  // --- Tab 3: Sync Calendar(s) vs. Import Calendars + Per-User Google Sub-Calendars ---
+  let allCalendars = $state<CalendarInfo[]>([]);
   let syncAccountId = $state('');
   let googleCalendars = $state<GoogleCalOption[]>([]);
   let selectedCalId = $state('');
   let loadingCals = $state(false);
   let externalMsg = $state('');
   let syncingAll = $state(false);
+  let busyCalId = $state('');
 
   let icsFeeds = $state<ICSFeedItem[]>([]);
   let newFeedName = $state('');
   let newFeedURL = $state('');
   let newFeedLabel = $state('Busy — Work');
-  let newFeedPrivacy = $state<'busy_only' | 'full_title'>('busy_only');
-  let newFeedPush = $state(true);
+  let newFeedTargetCal = $state('main');
+  let newFeedPrivacy = $state<PrivacyMode>('busy_only');
+  let newFeedMirror = $state(true);
+  let newFeedBlocksBooking = $state(true);
+
   let editingFeedId = $state('');
   let editFeedName = $state('');
   let editFeedLabel = $state('');
   let editFeedURL = $state('');
-  let editFeedPrivacy = $state<'busy_only' | 'full_title'>('busy_only');
-  let editFeedPush = $state(true);
+  let editFeedTargetCal = $state('main');
+  let editFeedPrivacy = $state<PrivacyMode>('busy_only');
+  let editFeedMirror = $state(true);
+  let editFeedBlocksBooking = $state(true);
   let icsMsg = $state('');
   let busyFeedId = $state('');
+
+  const canManageSources = $derived(calendarStore.isHousehold || calendarStore.realIsAdmin);
+  const canAdmin = $derived(calendarStore.realIsAdmin);
 
   // Sync tab with ?tab= query param (enforcing collaborator scoping to screenshot tab).
   $effect(() => {
     const raw = page.url.searchParams.get('tab');
-    if (!calendarStore.isHousehold) {
+    if (!canManageSources) {
       activeTab = 'screenshot';
       return;
     }
@@ -93,16 +114,32 @@
     const gState = page.url.searchParams.get('google');
     const gErr = page.url.searchParams.get('google_error');
     if (gState === 'connected') {
-      gmailMsg = 'Google account connected successfully.';
+      gmailMsg = 'Google account connected successfully (Gmail scraping is off by default — toggle on if desired).';
+      externalMsg = 'Google account connected successfully.';
     } else if (gErr) {
       gmailMsg = `Google connection error: ${gErr}`;
     }
   });
 
+  // Auto-select acted-as user's calendar when adding an Import Calendar while in Switch-To-User mode.
+  $effect(() => {
+    if (calendarStore.isActingAs && calendarStore.ownCalendarId) {
+      newFeedTargetCal = calendarStore.ownCalendarId;
+    } else if (!calendarStore.isActingAs && newFeedTargetCal === '') {
+      newFeedTargetCal = 'main';
+    }
+  });
+
   function switchTab(tab: ImportTab) {
-    if (!calendarStore.isHousehold && tab !== 'screenshot') return;
+    if (!canManageSources && tab !== 'screenshot') return;
     activeTab = tab;
     void goto(`/import?tab=${tab}`, { replaceState: true, noScroll: true });
+  }
+
+  function calendarLabelById(id: string): string {
+    if (!id || id === 'main') return 'Main Shared Calendar';
+    const match = allCalendars.find((c) => c.id === id);
+    return match ? match.name : id;
   }
 
   // --- Screenshot Import Functions ---
@@ -119,6 +156,7 @@
       const resp = await fetch(`/api/calendar/import/parse?timezone=${tz}`, {
         method: 'POST',
         body: fd,
+        headers: calAuthHeaders(),
         credentials: 'same-origin'
       });
       const data = await resp.json();
@@ -176,14 +214,16 @@
     errorMsg = '';
     statusMsg = '';
     try {
-      const res = await apiFetch<{ count: number; target: string }>('/api/calendar/import/commit', {
+      const res = await calFetch<{ count: number; target: string }>('/api/calendar/import/commit', {
         method: 'POST',
         body: JSON.stringify({ items: chosen })
       });
       candidates = [];
       statusMsg =
         res.target === 'collaborator_calendar'
-          ? `Added ${res.count} event(s) exclusively to your personal calendar!`
+          ? calendarStore.isActingAs
+            ? `Added ${res.count} event(s) to ${calendarStore.actingAsName}'s calendar!`
+            : `Added ${res.count} event(s) exclusively to your personal calendar!`
           : `Added ${res.count} event(s) to Main Shared Calendar & synced to Google Calendar!`;
     } catch (err) {
       errorMsg = err instanceof Error ? err.message : 'Failed to commit events.';
@@ -192,15 +232,15 @@
     }
   }
 
-  // --- Google Accounts, Gmail Scraping & External Calendars ---
+  // --- Google Accounts, Gmail Scraping & Sync vs. Import Calendars ---
   async function loadGoogleCalendars(accountId: string) {
-    if (!calendarStore.isAdmin || !accountId) {
+    if (!canAdmin || !accountId) {
       googleCalendars = [];
       return;
     }
     loadingCals = true;
     try {
-      const res = await apiFetch<{ calendars: GoogleCalOption[] }>(
+      const res = await calFetch<{ calendars: GoogleCalOption[] }>(
         `/api/integrations/google/calendars?account_id=${encodeURIComponent(accountId)}`
       );
       googleCalendars = res.calendars || [];
@@ -218,19 +258,25 @@
   }
 
   async function loadSources() {
-    if (!calendarStore.isHousehold) return;
+    if (!canManageSources) return;
     try {
-      const gs = await apiFetch<GoogleStatus>('/api/integrations/google/status');
+      const calRes = await calFetch<{ calendars: CalendarInfo[] }>('/api/calendar/calendars');
+      allCalendars = calRes.calendars || [];
+    } catch {
+      allCalendars = [];
+    }
+    try {
+      const gs = await calFetch<GoogleStatus>('/api/integrations/google/status');
       googleStatus = gs;
       googleAccounts = gs.accounts || (gs.integration ? [gs.integration] : []);
       const syncAcct =
         gs.calendar_sync_account ||
-        googleAccounts.find((a) => a.sync_calendar) ||
+        googleAccounts.find((a) => a.sync_calendar && (a.sync_mode || 'bidirectional_sync') === 'bidirectional_sync') ||
         googleAccounts[0];
       if (syncAcct) {
         syncAccountId = syncAcct.id;
         selectedCalId = syncAcct.selected_calendar_id || 'primary';
-        if (calendarStore.isAdmin) {
+        if (canAdmin) {
           void loadGoogleCalendars(syncAcct.id);
         }
       } else {
@@ -242,7 +288,7 @@
       googleAccounts = [];
     }
     try {
-      const f = await apiFetch<{ feeds: ICSFeedItem[] }>('/api/integrations/ics-feeds');
+      const f = await calFetch<{ feeds: ICSFeedItem[] }>('/api/integrations/ics-feeds');
       icsFeeds = f.feeds || [];
     } catch {
       icsFeeds = [];
@@ -250,10 +296,10 @@
   }
 
   async function loadTriageItems() {
-    if (!calendarStore.isHousehold) return;
+    if (!canManageSources) return;
     loadingTriage = true;
     try {
-      const res = await apiFetch<{ items: PreviewCandidate[] }>(
+      const res = await calFetch<{ items: PreviewCandidate[] }>(
         `/api/calendar/triage?status=${encodeURIComponent(triageStatus)}`
       );
       triageItems = res.items || [];
@@ -262,14 +308,20 @@
     }
   }
 
-  async function toggleGoogleAccountFlag(
+  async function updateGoogleAccount(
     acct: GoogleAccountInfo,
-    patch: { scrape_gmail?: boolean; sync_calendar?: boolean }
+    patch: {
+      scrape_gmail?: boolean;
+      sync_calendar?: boolean;
+      sync_mode?: 'bidirectional_sync' | 'one_way_import';
+      target_calendar_id?: string;
+    }
   ) {
     busyAccountId = acct.id;
     gmailMsg = '';
+    externalMsg = '';
     try {
-      await apiFetch(`/api/integrations/google/accounts/${encodeURIComponent(acct.id)}`, {
+      await calFetch(`/api/integrations/google/accounts/${encodeURIComponent(acct.id)}`, {
         method: 'PATCH',
         body: JSON.stringify(patch)
       });
@@ -285,7 +337,7 @@
     busyAccountId = id;
     gmailMsg = '';
     try {
-      await apiFetch(`/api/integrations/google/accounts/${encodeURIComponent(id)}`, {
+      await calFetch(`/api/integrations/google/accounts/${encodeURIComponent(id)}`, {
         method: 'DELETE'
       });
       gmailMsg = 'Disconnected Google account.';
@@ -302,7 +354,7 @@
     scanningGmail = true;
     gmailMsg = '';
     try {
-      const res = await apiFetch<{ new_triage_items: number }>('/api/calendar/triage/scan', {
+      const res = await calFetch<{ new_triage_items: number }>('/api/calendar/triage/scan', {
         method: 'POST'
       });
       gmailMsg = `Gmail scan finished: ${res.new_triage_items || 0} new candidate event(s) found.`;
@@ -319,7 +371,7 @@
   async function approveTriage(id: string) {
     busyTriageId = id;
     try {
-      await apiFetch(`/api/calendar/triage/${encodeURIComponent(id)}/approve`, { method: 'POST' });
+      await calFetch(`/api/calendar/triage/${encodeURIComponent(id)}/approve`, { method: 'POST' });
       await Promise.all([loadTriageItems(), calendarStore.refresh()]);
     } finally {
       busyTriageId = '';
@@ -329,30 +381,31 @@
   async function dismissTriage(id: string) {
     busyTriageId = id;
     try {
-      await apiFetch(`/api/calendar/triage/${encodeURIComponent(id)}/dismiss`, { method: 'POST' });
+      await calFetch(`/api/calendar/triage/${encodeURIComponent(id)}/dismiss`, { method: 'POST' });
       await Promise.all([loadTriageItems(), calendarStore.refresh()]);
     } finally {
       busyTriageId = '';
     }
   }
 
-  async function saveGoogleCalendarLink() {
+  async function saveGoogleSyncLink() {
     if (!syncAccountId || !selectedCalId) return;
     externalMsg = '';
     const match = googleCalendars.find((c) => c.id === selectedCalId);
     try {
-      await apiFetch(`/api/integrations/google/accounts/${encodeURIComponent(syncAccountId)}`, {
+      await calFetch(`/api/integrations/google/accounts/${encodeURIComponent(syncAccountId)}`, {
         method: 'PATCH',
         body: JSON.stringify({
           calendar_id: selectedCalId,
           calendar_name: match?.summary || selectedCalId,
+          sync_mode: 'bidirectional_sync',
           sync_calendar: true
         })
       });
-      externalMsg = 'Saved bidirectional Shared Google Calendar link.';
+      externalMsg = 'Saved bidirectional Sync Calendar link (Main Shared Calendar ↔ Google Calendar).';
       await loadSources();
     } catch (err) {
-      externalMsg = err instanceof Error ? err.message : 'Failed to save Google Calendar link.';
+      externalMsg = err instanceof Error ? err.message : 'Failed to save Sync Calendar link.';
     }
   }
 
@@ -361,8 +414,8 @@
     syncingAll = true;
     externalMsg = '';
     try {
-      await apiFetch('/api/integrations/google/sync', { method: 'POST' });
-      externalMsg = 'Sync completed across Shared Google Calendar, Gmail Scraping, and ICS feeds.';
+      await calFetch('/api/integrations/google/sync', { method: 'POST' });
+      externalMsg = 'Sync completed across Sync Calendar, Import Calendars, and Gmail Scraping.';
       await Promise.all([loadSources(), loadTriageItems(), calendarStore.refresh()]);
     } catch (err) {
       externalMsg = err instanceof Error ? err.message : 'Sync failed.';
@@ -371,27 +424,75 @@
     }
   }
 
+  async function updateUserCalendarConfig(
+    cal: CalendarInfo,
+    patch: {
+      mirror_to_google?: boolean;
+      blocks_booking?: boolean;
+      privacy_mode?: PrivacyMode;
+      google_mirror_calendar_id?: string;
+      google_mirror_calendar_name?: string;
+    }
+  ) {
+    busyCalId = cal.id;
+    externalMsg = '';
+    try {
+      await calFetch(`/api/calendar/calendars/${encodeURIComponent(cal.id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(patch)
+      });
+      externalMsg = `Updated settings for ${cal.name}.`;
+      await loadSources();
+    } catch (err) {
+      externalMsg = err instanceof Error ? err.message : 'Failed to update calendar settings.';
+    } finally {
+      busyCalId = '';
+    }
+  }
+
+  async function provisionSubCalendar(cal: CalendarInfo) {
+    busyCalId = cal.id;
+    externalMsg = '';
+    try {
+      const res = await calFetch<{ calendar: CalendarInfo }>(
+        `/api/calendar/calendars/${encodeURIComponent(cal.id)}/provision-google-subcalendar`,
+        { method: 'POST' }
+      );
+      externalMsg = `Provisioned Google sub-calendar "${res.calendar.google_mirror_calendar_name || cal.name}" inside the Sync Google Account.`;
+      await loadSources();
+    } catch (err) {
+      externalMsg = err instanceof Error ? err.message : 'Failed to provision Google sub-calendar.';
+    } finally {
+      busyCalId = '';
+    }
+  }
+
   async function addICSFeed(e: SubmitEvent) {
     e.preventDefault();
     if (!newFeedName.trim() || !newFeedURL.trim()) return;
     icsMsg = '';
     try {
-      const res = await apiFetch<{ feed: ICSFeedItem }>('/api/integrations/ics-feeds', {
+      const targetCal = allCalendars.find((c) => c.id === newFeedTargetCal);
+      const res = await calFetch<{ feed: ICSFeedItem }>('/api/integrations/ics-feeds', {
         method: 'POST',
         body: JSON.stringify({
           name: newFeedName.trim(),
           url: newFeedURL.trim(),
           label: newFeedLabel.trim() || 'Busy — Work',
+          target_calendar_id: newFeedTargetCal || 'main',
+          owner_profile_id: targetCal?.owner_user_id || '',
           privacy_mode: newFeedPrivacy,
-          push_to_google: newFeedPush
+          mirror_to_google: newFeedMirror,
+          push_to_google: newFeedMirror,
+          blocks_booking: newFeedBlocksBooking
         })
       });
       newFeedName = '';
       newFeedURL = '';
-      icsMsg = `Added ICS feed "${res.feed.name}" (URL encrypted at rest).`;
+      icsMsg = `Added one-way Import Calendar "${res.feed.name}" → ${calendarLabelById(res.feed.target_calendar_id)} (URL encrypted at rest).`;
       await loadSources();
     } catch (err) {
-      icsMsg = err instanceof Error ? err.message : 'Failed to add ICS feed.';
+      icsMsg = err instanceof Error ? err.message : 'Failed to add Import Calendar feed.';
     }
   }
 
@@ -400,8 +501,10 @@
     editFeedName = feed.name;
     editFeedLabel = feed.label;
     editFeedURL = '';
+    editFeedTargetCal = feed.target_calendar_id || 'main';
     editFeedPrivacy = feed.privacy_mode;
-    editFeedPush = feed.push_to_google;
+    editFeedMirror = feed.mirror_to_google ?? feed.push_to_google;
+    editFeedBlocksBooking = feed.blocks_booking ?? true;
   }
 
   async function saveEditFeed(e: SubmitEvent) {
@@ -410,24 +513,29 @@
     busyFeedId = editingFeedId;
     icsMsg = '';
     try {
+      const targetCal = allCalendars.find((c) => c.id === editFeedTargetCal);
       const body: Record<string, unknown> = {
         name: editFeedName.trim(),
         label: editFeedLabel.trim(),
+        target_calendar_id: editFeedTargetCal || 'main',
+        owner_profile_id: targetCal?.owner_user_id || '',
         privacy_mode: editFeedPrivacy,
-        push_to_google: editFeedPush
+        mirror_to_google: editFeedMirror,
+        push_to_google: editFeedMirror,
+        blocks_booking: editFeedBlocksBooking
       };
       if (editFeedURL.trim()) {
         body.url = editFeedURL.trim();
       }
-      await apiFetch(`/api/integrations/ics-feeds/${encodeURIComponent(editingFeedId)}`, {
+      await calFetch(`/api/integrations/ics-feeds/${encodeURIComponent(editingFeedId)}`, {
         method: 'PATCH',
         body: JSON.stringify(body)
       });
       editingFeedId = '';
-      icsMsg = 'Updated ICS feed settings.';
+      icsMsg = 'Updated Import Calendar settings.';
       await loadSources();
     } catch (err) {
-      icsMsg = err instanceof Error ? err.message : 'Failed to update ICS feed.';
+      icsMsg = err instanceof Error ? err.message : 'Failed to update Import Calendar.';
     } finally {
       busyFeedId = '';
     }
@@ -437,14 +545,14 @@
     busyFeedId = id;
     icsMsg = '';
     try {
-      const res = await apiFetch<{ mirrored_events: number }>(
+      const res = await calFetch<{ mirrored_events: number }>(
         `/api/integrations/ics-feeds/${encodeURIComponent(id)}/sync`,
         { method: 'POST' }
       );
-      icsMsg = `Synced feed: ${res.mirrored_events} event(s) mirrored.`;
+      icsMsg = `One-way pull complete: ${res.mirrored_events} event(s) imported.`;
       await loadSources();
     } catch (err) {
-      icsMsg = err instanceof Error ? err.message : 'ICS sync failed.';
+      icsMsg = err instanceof Error ? err.message : 'Import sync failed.';
     } finally {
       busyFeedId = '';
     }
@@ -453,7 +561,7 @@
   async function toggleFeedPrivacy(feed: ICSFeedItem) {
     busyFeedId = feed.id;
     try {
-      await apiFetch(`/api/integrations/ics-feeds/${encodeURIComponent(feed.id)}`, {
+      await calFetch(`/api/integrations/ics-feeds/${encodeURIComponent(feed.id)}`, {
         method: 'PATCH',
         body: JSON.stringify({
           privacy_mode: feed.privacy_mode === 'busy_only' ? 'full_title' : 'busy_only'
@@ -468,13 +576,17 @@
   async function deleteFeed(id: string) {
     busyFeedId = id;
     try {
-      await apiFetch(`/api/integrations/ics-feeds/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      await calFetch(`/api/integrations/ics-feeds/${encodeURIComponent(id)}`, { method: 'DELETE' });
       if (editingFeedId === id) editingFeedId = '';
       await loadSources();
     } finally {
       busyFeedId = '';
     }
   }
+
+  const userPersonalCalendars = $derived(
+    allCalendars.filter((c) => c.kind === 'collaborator')
+  );
 
   $effect(() => {
     if (page.url.searchParams.get('shared') === '1') {
@@ -483,14 +595,16 @@
   });
 
   $effect(() => {
-    if (calendarStore.isHousehold) {
+    void calendarStore.actAsUserId;
+    if (canManageSources) {
       void loadSources();
     }
   });
 
   $effect(() => {
     void triageStatus;
-    if (calendarStore.isHousehold) {
+    void calendarStore.actAsUserId;
+    if (canManageSources) {
       void loadTriageItems();
     }
   });
@@ -505,15 +619,17 @@
     <div>
       <h1 style="margin:0;">Import &amp; Sources</h1>
       <p style="margin:0.25rem 0 0;color:var(--text-muted);">
-        {#if calendarStore.isCollaborator}
+        {#if !canManageSources}
           Import schedules from screenshots or photos directly into your personal calendar with visual Calendar/List preview.
+        {:else if calendarStore.isActingAs}
+          Acting as <strong>{calendarStore.actingAsName}</strong> — screenshot imports and new Import Calendars scope automatically to {calendarStore.actingAsName}’s calendar.
         {:else}
-          Import schedules from screenshots, scrape events from multiple Gmail accounts, and manage Shared Google Calendar &amp; M365 ICS feeds.
+          Configure bidirectional Sync Calendar(s), one-way Import Calendars (per-user Google sub-calendars &amp; M365 ICS), Gmail scraping, and Screenshot AI import.
         {/if}
       </p>
     </div>
 
-    {#if calendarStore.isHousehold}
+    {#if canManageSources}
       <div class="cal-seg" role="tablist" aria-label="Import source tabs">
         <button
           type="button"
@@ -540,18 +656,20 @@
           class:active={activeTab === 'external'}
           onclick={() => switchTab('external')}
         >
-          External Calendars
+          Sync &amp; Import Calendars
         </button>
       </div>
     {/if}
   </header>
 
-  {#if activeTab === 'screenshot' || !calendarStore.isHousehold}
+  {#if activeTab === 'screenshot' || !canManageSources}
     <div class="mwap-card" style="padding:1.25rem;display:flex;flex-direction:column;gap:0.85rem;">
       <div>
         <h2 style="margin:0 0 0.25rem;font-size:1.1rem;">Screenshot / Photo AI Import</h2>
         <p style="margin:0;font-size:0.9rem;color:var(--text-muted);">
-          {#if calendarStore.isCollaborator}
+          {#if calendarStore.isActingAs}
+            Upload or snap a schedule photo — extracted events save to <strong>{calendarStore.actingAsName}’s Calendar</strong> (and mirror to their dedicated Google sub-calendar if enabled).
+          {:else if calendarStore.isCollaborator}
             Upload or snap a photo of your schedule. Extracted events save exclusively to your personal calendar.
           {:else}
             Share any flyer, schedule, or text screenshot from your phone’s Share Sheet, or upload/snap a photo directly. Preview visual overlaps before committing to Main Shared Calendar.
@@ -592,9 +710,11 @@
           <button type="button" class="mwap-btn mwap-btn-primary" disabled={committing} onclick={commitSelected}>
             {committing
               ? 'Saving…'
-              : calendarStore.isCollaborator
-                ? 'Save Selected to My Calendar'
-                : 'Add Selected to Main Calendar'}
+              : calendarStore.isActingAs
+                ? `Save Selected to ${calendarStore.actingAsName}'s Calendar`
+                : calendarStore.isCollaborator
+                  ? 'Save Selected to My Calendar'
+                  : 'Add Selected to Main Calendar'}
           </button>
         </div>
 
@@ -605,13 +725,13 @@
     <section class="mwap-card" style="padding:1.25rem;display:flex;flex-direction:column;gap:0.95rem;">
       <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:0.75rem;flex-wrap:wrap;">
         <div>
-          <h2 style="margin:0 0 0.25rem;font-size:1.15rem;">Connected Google Accounts (Gmail Scraping)</h2>
+          <h2 style="margin:0 0 0.25rem;font-size:1.15rem;">Connected Google Accounts (Optional Gmail Scraping)</h2>
           <p style="margin:0;color:var(--text-muted);font-size:0.9rem;">
-            Connect one or more Google accounts under the shared OAuth client and toggle Gmail scraping or Calendar sync independently.
+            Gmail scraping is <strong>strictly optional</strong> (defaults to off when connecting a Sync Calendar account). Toggle Gmail scraping independently per connected Google account.
           </p>
         </div>
         <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
-          {#if calendarStore.isAdmin}
+          {#if canAdmin}
             <a
               href="/api/integrations/google/start?return_to=%2Fimport%3Ftab%3Dgmail"
               class="mwap-btn mwap-btn-primary"
@@ -636,8 +756,8 @@
 
       {#if googleAccounts.length === 0}
         <div class="sub-box" style="color:var(--text-muted);font-size:0.9rem;">
-          {#if calendarStore.isAdmin}
-            No Google accounts connected yet. Click <strong>Connect Google Account</strong> above to enable Gmail schedule scraping.
+          {#if canAdmin}
+            No Google accounts connected yet. Click <strong>Connect Google Account</strong> above to get started.
             {#if googleStatus?.redirect_uri}
               <div style="margin-top:0.35rem;font-size:0.8rem;">
                 Authorized redirect URI: <code>{googleStatus.redirect_uri}</code>
@@ -660,14 +780,18 @@
                     <span class="cal-badge">Connected</span>
                   {/if}
                   {#if acct.sync_calendar}
-                    <span class="cal-badge">Calendar Sync: {acct.selected_calendar_name || acct.selected_calendar_id || 'Primary'}</span>
+                    <span class="cal-badge">
+                      {acct.sync_mode === 'one_way_import' ? 'Import Calendar (One-Way)' : 'Sync Calendar (Bidirectional)'}: {acct.selected_calendar_name || acct.selected_calendar_id || 'Primary'}
+                    </span>
                   {/if}
                 </div>
                 <div style="font-size:0.78rem;color:var(--text-muted);">
                   {#if acct.gmail_last_checked_at}
                     Last Gmail scan: {new Date(acct.gmail_last_checked_at).toLocaleString()}
+                  {:else if acct.scrape_gmail}
+                    Gmail scraping enabled — not scanned yet
                   {:else}
-                    Not scanned yet
+                    Gmail scraping disabled
                   {/if}
                 </div>
                 {#if acct.last_error}
@@ -680,9 +804,9 @@
                   <input
                     type="checkbox"
                     checked={acct.scrape_gmail}
-                    disabled={!calendarStore.isAdmin || busyAccountId === acct.id}
+                    disabled={!canAdmin || busyAccountId === acct.id}
                     onchange={(e) =>
-                      toggleGoogleAccountFlag(acct, {
+                      updateGoogleAccount(acct, {
                         scrape_gmail: (e.currentTarget as HTMLInputElement).checked
                       })}
                   />
@@ -693,16 +817,16 @@
                   <input
                     type="checkbox"
                     checked={acct.sync_calendar}
-                    disabled={!calendarStore.isAdmin || busyAccountId === acct.id}
+                    disabled={!canAdmin || busyAccountId === acct.id}
                     onchange={(e) =>
-                      toggleGoogleAccountFlag(acct, {
+                      updateGoogleAccount(acct, {
                         sync_calendar: (e.currentTarget as HTMLInputElement).checked
                       })}
                   />
                   <span>Sync Calendar</span>
                 </label>
 
-                {#if calendarStore.isAdmin && (acct.needs_reconnect || acct.last_error)}
+                {#if canAdmin && (acct.needs_reconnect || acct.last_error)}
                   <a
                     href="/api/integrations/google/start?return_to=%2Fimport%3Ftab%3Dgmail"
                     class="mwap-btn mwap-btn-primary"
@@ -711,7 +835,7 @@
                   </a>
                 {/if}
 
-                {#if calendarStore.isAdmin}
+                {#if canAdmin}
                   <button
                     type="button"
                     class="mwap-btn"
@@ -764,12 +888,16 @@
       {/if}
     </section>
   {:else if activeTab === 'external'}
+    <!-- SECTION 1: SYNC CALENDAR(S) — FULL BIDIRECTIONAL SYNC -->
     <section class="mwap-card" style="padding:1.25rem;display:flex;flex-direction:column;gap:1rem;">
       <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:0.75rem;flex-wrap:wrap;">
         <div>
-          <h2 style="margin:0 0 0.25rem;font-size:1.15rem;">Shared Google Calendar Bidirectional Link</h2>
-          <p style="margin:0;color:var(--text-muted);font-size:0.9rem;">
-            Choose any connected Google account and target Google Calendar to sync bidirectionally with Main Shared Calendar (including admin-approved collaborator events).
+          <div style="display:flex;align-items:center;gap:0.5rem;flex-wrap:wrap;">
+            <h2 style="margin:0;font-size:1.15rem;">Sync Calendar (Full Bidirectional Sync)</h2>
+            <span class="cal-badge sync-badge">Bidirectional Sync</span>
+          </div>
+          <p style="margin:0.3rem 0 0;color:var(--text-muted);font-size:0.9rem;">
+            Connect your primary shared Google account &amp; select the Google Calendar kept in full bidirectional sync with <strong>Main Shared Calendar</strong> (pulls Google → App and pushes App events, bookings &amp; approved entries → Google). Gmail scraping stays off unless you opt in.
           </p>
         </div>
         <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
@@ -779,9 +907,9 @@
             disabled={syncingAll}
             onclick={triggerFullSync}
           >
-            {syncingAll ? 'Syncing…' : 'Sync Now'}
+            {syncingAll ? 'Syncing…' : 'Sync All Now'}
           </button>
-          {#if calendarStore.isAdmin}
+          {#if canAdmin}
             <a
               href="/api/integrations/google/start?return_to=%2Fimport%3Ftab%3Dexternal"
               class="mwap-btn"
@@ -793,23 +921,23 @@
       </div>
 
       {#if externalMsg}
-        <p style="margin:0;font-size:0.88rem;color:var(--accent);">{externalMsg}</p>
+        <p style="margin:0;font-size:0.88rem;color:var(--accent);font-weight:500;">{externalMsg}</p>
       {/if}
 
       {#if googleAccounts.length === 0}
         <div class="sub-box" style="color:var(--text-muted);font-size:0.9rem;">
-          No Google account connected yet. Connect a Google account to enable bidirectional calendar sync.
+          No Google account connected yet. Connect your shared Google account to enable bidirectional Sync Calendar and per-user Google sub-calendars.
         </div>
       {:else}
         {@const activeSyncAcct = googleAccounts.find((a) => a.id === syncAccountId) || googleAccounts[0]}
         <div class="sub-box">
           <div class="form-grid">
             <label class="field">
-              <span>Connected Google Account</span>
+              <span>Primary Sync Google Account</span>
               <select
                 class="mwap-input"
                 value={syncAccountId}
-                disabled={!calendarStore.isAdmin}
+                disabled={!canAdmin}
                 onchange={(e) => {
                   syncAccountId = (e.currentTarget as HTMLSelectElement).value;
                   void loadGoogleCalendars(syncAccountId);
@@ -817,18 +945,18 @@
               >
                 {#each googleAccounts as acct (acct.id)}
                   <option value={acct.id}>
-                    {acct.google_email}{acct.sync_calendar ? ' (Active Sync)' : ''}
+                    {acct.google_email}{acct.sync_calendar && acct.sync_mode !== 'one_way_import' ? ' (Active Sync)' : ''}
                   </option>
                 {/each}
               </select>
             </label>
 
             <label class="field">
-              <span>Target Shared Google Calendar</span>
+              <span>Shared Bidirectional Google Calendar</span>
               <select
                 class="mwap-input"
                 bind:value={selectedCalId}
-                disabled={!calendarStore.isAdmin || loadingCals}
+                disabled={!canAdmin || loadingCals}
               >
                 {#if googleCalendars.length === 0}
                   <option value={selectedCalId}>
@@ -854,7 +982,7 @@
                 <span class="cal-badge conflict" style="margin-left:0.4rem;">Needs Reconnect</span>
               {/if}
             </div>
-            {#if calendarStore.isAdmin}
+            {#if canAdmin}
               <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
                 {#if activeSyncAcct?.needs_reconnect}
                   <a
@@ -864,8 +992,8 @@
                     Reconnect Account
                   </a>
                 {/if}
-                <button type="button" class="mwap-btn" onclick={saveGoogleCalendarLink}>
-                  Save Shared Calendar Link
+                <button type="button" class="mwap-btn" onclick={saveGoogleSyncLink}>
+                  Save Sync Calendar
                 </button>
               </div>
             {/if}
@@ -874,32 +1002,177 @@
       {/if}
     </section>
 
+    <!-- SECTION 2: PER-USER DEDICATED GOOGLE SUB-CALENDARS -->
+    {#if userPersonalCalendars.length > 0}
+      <section class="mwap-card" style="padding:1.25rem;display:flex;flex-direction:column;gap:0.85rem;">
+        <div>
+          <div style="display:flex;align-items:center;gap:0.5rem;flex-wrap:wrap;">
+            <h2 style="margin:0;font-size:1.15rem;">Per-User Dedicated Google Sub-Calendars</h2>
+            <span class="cal-badge">Separate Sub-Calendars</span>
+          </div>
+          <p style="margin:0.3rem 0 0;color:var(--text-muted);font-size:0.9rem;">
+            Each managed user’s personal calendar (and any Import Calendars scoped to them) mirrors into its own separate secondary Google Calendar inside your Sync Google Account — 100% separate from Main Shared Calendar in Google Calendar.
+          </p>
+        </div>
+
+        <div style="display:flex;flex-direction:column;gap:0.65rem;">
+          {#each userPersonalCalendars as cal (cal.id)}
+            <div class="sub-box">
+              <div class="account-row">
+                <div style="display:flex;align-items:center;gap:0.5rem;flex-wrap:wrap;">
+                  <span style="width:12px;height:12px;border-radius:999px;background:{cal.color};display:inline-block;"></span>
+                  <strong>{cal.name}</strong>
+                  {#if cal.google_mirror_calendar_id}
+                    <span class="cal-badge">
+                      Sub-Calendar: {cal.google_mirror_calendar_name || cal.google_mirror_calendar_id}
+                    </span>
+                  {:else}
+                    <span class="cal-badge">Auto-creates on first event</span>
+                  {/if}
+                </div>
+
+                {#if canAdmin && !cal.google_mirror_calendar_id && googleAccounts.length > 0}
+                  <button
+                    type="button"
+                    class="mwap-btn"
+                    disabled={busyCalId === cal.id}
+                    onclick={() => provisionSubCalendar(cal)}
+                  >
+                    Create Google Sub-Calendar
+                  </button>
+                {/if}
+              </div>
+
+              <div class="account-actions">
+                <label class="toggle-chip">
+                  <input
+                    type="checkbox"
+                    checked={cal.mirror_to_google !== false}
+                    disabled={busyCalId === cal.id}
+                    onchange={(e) =>
+                      updateUserCalendarConfig(cal, {
+                        mirror_to_google: (e.currentTarget as HTMLInputElement).checked
+                      })}
+                  />
+                  <span>Mirror to dedicated Google sub-calendar</span>
+                </label>
+
+                <label class="toggle-chip">
+                  <input
+                    type="checkbox"
+                    checked={cal.blocks_booking !== false}
+                    disabled={!canAdmin || busyCalId === cal.id}
+                    onchange={(e) =>
+                      updateUserCalendarConfig(cal, {
+                        blocks_booking: (e.currentTarget as HTMLInputElement).checked
+                      })}
+                  />
+                  <span>Block public booking availability</span>
+                </label>
+
+                <label style="display:inline-flex;align-items:center;gap:0.4rem;font-size:0.84rem;">
+                  <span style="color:var(--text-muted);">Privacy:</span>
+                  <select
+                    class="mwap-input"
+                    style="width:auto;min-height:34px;"
+                    value={cal.privacy_mode || 'full_title'}
+                    disabled={busyCalId === cal.id}
+                    onchange={(e) =>
+                      updateUserCalendarConfig(cal, {
+                        privacy_mode: (e.currentTarget as HTMLSelectElement).value as PrivacyMode
+                      })}
+                  >
+                    <option value="full_title">Full Title</option>
+                    <option value="busy_only">Busy Only</option>
+                  </select>
+                </label>
+
+                {#if canAdmin && googleCalendars.length > 0}
+                  <label style="display:inline-flex;align-items:center;gap:0.4rem;font-size:0.84rem;">
+                    <span style="color:var(--text-muted);">Bind Existing:</span>
+                    <select
+                      class="mwap-input"
+                      style="width:auto;min-height:34px;max-width:210px;"
+                      value={cal.google_mirror_calendar_id || ''}
+                      disabled={busyCalId === cal.id}
+                      onchange={(e) => {
+                        const gid = (e.currentTarget as HTMLSelectElement).value;
+                        const found = googleCalendars.find((g) => g.id === gid);
+                        if (gid) {
+                          void updateUserCalendarConfig(cal, {
+                            google_mirror_calendar_id: gid,
+                            google_mirror_calendar_name: found?.summary || gid
+                          });
+                        }
+                      }}
+                    >
+                      <option value="">Auto-provision new…</option>
+                      {#each googleCalendars as gcal (gcal.id)}
+                        <option value={gcal.id}>{gcal.summary}</option>
+                      {/each}
+                    </select>
+                  </label>
+                {/if}
+              </div>
+            </div>
+          {/each}
+        </div>
+      </section>
+    {/if}
+
+    <!-- SECTION 3: IMPORT CALENDARS — STRICT ONE-WAY PULL (M365 / ICS FEEDS + READ-ONLY GOOGLE) -->
     <section class="mwap-card" style="padding:1.25rem;display:flex;flex-direction:column;gap:0.9rem;">
       <div>
-        <h2 style="margin:0 0 0.25rem;font-size:1.15rem;">M365 / External Published ICS Feeds</h2>
-        <p style="margin:0;color:var(--text-muted);font-size:0.9rem;">
-          Mirror work or external calendars onto Main Shared Calendar as Busy-Only blocks or Full-Title events, optionally pushing to Google Calendar. Feed URLs are AES-256-GCM encrypted at rest.
+        <div style="display:flex;align-items:center;gap:0.5rem;flex-wrap:wrap;">
+          <h2 style="margin:0;font-size:1.15rem;">Import Calendars (Strict One-Way Pull)</h2>
+          <span class="cal-badge import-badge">One-Way Import Only</span>
+        </div>
+        <p style="margin:0.3rem 0 0;color:var(--text-muted);font-size:0.9rem;">
+          Pull external work calendars (M365 published ICS URLs or read-only calendars) strictly one-way — never writing back to the source. Scope each feed to Main Shared Calendar or any user’s dedicated personal calendar &amp; Google sub-calendar.
         </p>
       </div>
 
       {#if icsMsg}
-        <p style="margin:0;font-size:0.88rem;color:var(--accent);">{icsMsg}</p>
+        <p style="margin:0;font-size:0.88rem;color:var(--accent);font-weight:500;">{icsMsg}</p>
       {/if}
 
       <form class="form-grid" onsubmit={addICSFeed}>
-        <input class="mwap-input" required placeholder="Feed name (e.g. Work M365)" bind:value={newFeedName} />
+        <input class="mwap-input" required placeholder="Import name (e.g. Work M365)" bind:value={newFeedName} />
         <input class="mwap-input" type="url" required placeholder="Published ICS URL (https://...)" bind:value={newFeedURL} />
-        <input class="mwap-input" placeholder="Busy label (default: Busy — Work)" bind:value={newFeedLabel} />
-        <select class="mwap-input" bind:value={newFeedPrivacy}>
-          <option value="busy_only">Privacy: Busy Only (hide titles)</option>
-          <option value="full_title">Privacy: Full Event Titles</option>
-        </select>
-        <label class="toggle-chip">
-          <input type="checkbox" bind:checked={newFeedPush} />
-          <span>Push blocks to Shared Google Calendar</span>
+
+        <label class="field">
+          <span>Target User / Calendar</span>
+          <select class="mwap-input" bind:value={newFeedTargetCal}>
+            <option value="main">Main Shared Calendar</option>
+            {#each userPersonalCalendars as cal (cal.id)}
+              <option value={cal.id}>{cal.name}</option>
+            {/each}
+          </select>
         </label>
+
+        <label class="field">
+          <span>Privacy Mode</span>
+          <select class="mwap-input" bind:value={newFeedPrivacy}>
+            <option value="busy_only">Busy Only (mask titles)</option>
+            <option value="full_title">Full Event Titles</option>
+          </select>
+        </label>
+
+        <input class="mwap-input" placeholder="Busy label (default: Busy — Work)" bind:value={newFeedLabel} />
+
+        <div style="display:flex;flex-direction:column;gap:0.4rem;">
+          <label class="toggle-chip">
+            <input type="checkbox" bind:checked={newFeedMirror} />
+            <span>Mirror to dedicated Google sub-calendar</span>
+          </label>
+          <label class="toggle-chip">
+            <input type="checkbox" bind:checked={newFeedBlocksBooking} />
+            <span>Block public booking availability</span>
+          </label>
+        </div>
+
         <div>
-          <button type="submit" class="mwap-btn mwap-btn-primary">Add ICS Feed</button>
+          <button type="submit" class="mwap-btn mwap-btn-primary">Add Import Calendar</button>
         </div>
       </form>
 
@@ -909,17 +1182,35 @@
             <div class="sub-box">
               {#if editingFeedId === feed.id}
                 <form class="form-grid" onsubmit={saveEditFeed}>
-                  <input class="mwap-input" required placeholder="Feed name" bind:value={editFeedName} />
+                  <input class="mwap-input" required placeholder="Import name" bind:value={editFeedName} />
                   <input class="mwap-input" type="url" placeholder="New ICS URL (leave blank to keep current)" bind:value={editFeedURL} />
-                  <input class="mwap-input" placeholder="Busy label" bind:value={editFeedLabel} />
-                  <select class="mwap-input" bind:value={editFeedPrivacy}>
-                    <option value="busy_only">Busy Only</option>
-                    <option value="full_title">Full Title</option>
-                  </select>
-                  <label class="toggle-chip">
-                    <input type="checkbox" bind:checked={editFeedPush} />
-                    <span>Push to Shared Google Calendar</span>
+                  <label class="field">
+                    <span>Target User / Calendar</span>
+                    <select class="mwap-input" bind:value={editFeedTargetCal}>
+                      <option value="main">Main Shared Calendar</option>
+                      {#each userPersonalCalendars as cal (cal.id)}
+                        <option value={cal.id}>{cal.name}</option>
+                      {/each}
+                    </select>
                   </label>
+                  <label class="field">
+                    <span>Privacy Mode</span>
+                    <select class="mwap-input" bind:value={editFeedPrivacy}>
+                      <option value="busy_only">Busy Only</option>
+                      <option value="full_title">Full Title</option>
+                    </select>
+                  </label>
+                  <input class="mwap-input" placeholder="Busy label" bind:value={editFeedLabel} />
+                  <div style="display:flex;flex-direction:column;gap:0.4rem;">
+                    <label class="toggle-chip">
+                      <input type="checkbox" bind:checked={editFeedMirror} />
+                      <span>Mirror to dedicated Google sub-calendar</span>
+                    </label>
+                    <label class="toggle-chip">
+                      <input type="checkbox" bind:checked={editFeedBlocksBooking} />
+                      <span>Block public booking availability</span>
+                    </label>
+                  </div>
                   <div style="display:flex;gap:0.45rem;flex-wrap:wrap;">
                     <button type="submit" class="mwap-btn mwap-btn-primary" disabled={busyFeedId === feed.id}>Save</button>
                     <button type="button" class="mwap-btn" onclick={() => (editingFeedId = '')}>Cancel</button>
@@ -930,15 +1221,19 @@
                   <div>
                     <div style="display:flex;align-items:center;gap:0.4rem;flex-wrap:wrap;">
                       <strong>{feed.name}</strong>
+                      <span class="cal-badge import-badge">One-Way Import</span>
+                      <span class="cal-badge">→ {calendarLabelById(feed.target_calendar_id)}</span>
                       <span class="cal-badge">{feed.privacy_mode === 'busy_only' ? 'Busy Only' : 'Full Title'}</span>
-                      <span class="cal-badge">Label: {feed.label}</span>
-                      {#if feed.push_to_google}
-                        <span class="cal-badge">Push → Google</span>
+                      {#if feed.mirror_to_google || feed.push_to_google}
+                        <span class="cal-badge">Mirrors → Google</span>
+                      {/if}
+                      {#if feed.blocks_booking !== false}
+                        <span class="cal-badge">Blocks Bookings</span>
                       {/if}
                     </div>
                     {#if feed.last_fetched_at}
                       <div style="font-size:0.78rem;color:var(--text-muted);margin-top:0.2rem;">
-                        Last fetched: {new Date(feed.last_fetched_at).toLocaleString()}
+                        Last pulled: {new Date(feed.last_fetched_at).toLocaleString()}
                       </div>
                     {/if}
                     {#if feed.last_error}
@@ -947,10 +1242,10 @@
                   </div>
                   <div style="display:flex;gap:0.4rem;flex-wrap:wrap;">
                     <button type="button" class="mwap-btn" disabled={busyFeedId === feed.id} onclick={() => syncFeed(feed.id)}>
-                      Sync Now
+                      Pull Now
                     </button>
                     <button type="button" class="mwap-btn" disabled={busyFeedId === feed.id} onclick={() => toggleFeedPrivacy(feed)}>
-                      {feed.privacy_mode === 'busy_only' ? 'Switch to Full Title' : 'Switch to Busy Only'}
+                      {feed.privacy_mode === 'busy_only' ? 'Full Title' : 'Busy Only'}
                     </button>
                     <button type="button" class="mwap-btn" disabled={busyFeedId === feed.id} onclick={() => startEditFeed(feed)}>
                       Edit
@@ -961,6 +1256,57 @@
                   </div>
                 </div>
               {/if}
+            </div>
+          {/each}
+        </div>
+      {/if}
+
+      {#if googleAccounts.length > 1 && canAdmin}
+        <hr style="border:0;border-top:1px solid var(--border);margin:0.25rem 0;" />
+        <div>
+          <h3 style="margin:0 0 0.25rem;font-size:1rem;">Read-Only Google Import Accounts</h3>
+          <p style="margin:0;font-size:0.84rem;color:var(--text-muted);">
+            Secondary connected Google accounts can pull one-way into any user’s calendar without ever writing back to that work Google account.
+          </p>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:0.5rem;">
+          {#each googleAccounts.filter((a) => a.id !== syncAccountId) as acct (acct.id)}
+            <div class="sub-box account-row">
+              <div>
+                <strong>{acct.google_email}</strong>
+                <span class="cal-badge import-badge" style="margin-left:0.4rem;">One-Way Google Import</span>
+              </div>
+              <div class="account-actions">
+                <select
+                  class="mwap-input"
+                  style="width:auto;min-height:34px;"
+                  value={acct.target_calendar_id || 'main'}
+                  disabled={busyAccountId === acct.id}
+                  onchange={(e) =>
+                    updateGoogleAccount(acct, {
+                      sync_mode: 'one_way_import',
+                      target_calendar_id: (e.currentTarget as HTMLSelectElement).value
+                    })}
+                >
+                  <option value="main">→ Main Shared Calendar</option>
+                  {#each userPersonalCalendars as cal (cal.id)}
+                    <option value={cal.id}>→ {cal.name}</option>
+                  {/each}
+                </select>
+                <label class="toggle-chip">
+                  <input
+                    type="checkbox"
+                    checked={acct.sync_calendar}
+                    disabled={busyAccountId === acct.id}
+                    onchange={(e) =>
+                      updateGoogleAccount(acct, {
+                        sync_mode: 'one_way_import',
+                        sync_calendar: (e.currentTarget as HTMLInputElement).checked
+                      })}
+                  />
+                  <span>Enable One-Way Pull</span>
+                </label>
+              </div>
             </div>
           {/each}
         </div>
@@ -1012,6 +1358,15 @@
     gap: 0.25rem;
     font-size: 0.84rem;
     font-weight: 500;
+  }
+  :global(.cal-badge.sync-badge) {
+    background: var(--accent-soft);
+    color: var(--accent);
+    border: 1px solid var(--accent);
+  }
+  :global(.cal-badge.import-badge) {
+    background: var(--surface);
+    border: 1px solid var(--border);
   }
   @media (max-width: 760px) {
     .form-grid {

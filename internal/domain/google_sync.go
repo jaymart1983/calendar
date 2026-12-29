@@ -254,8 +254,11 @@ func (s *Service) handleGoogleIntegrationCallback(w http.ResponseWriter, r *http
 
 	selectedID := "primary"
 	selectedName := "Primary Calendar"
+	syncMode := SyncModeBidirectional
+	targetCalID := MainCalendarID
 	syncCalendar := !hasCalendarSync
-	scrapeGmail := true
+	// PR #9: Do NOT force Gmail scraping on a Sync Calendar account — strictly opt-in (default false).
+	scrapeGmail := false
 	existingID := ""
 	if existing != nil {
 		existingID = existing.ID
@@ -266,8 +269,16 @@ func (s *Service) handleGoogleIntegrationCallback(w http.ResponseWriter, r *http
 		if encRefresh == "" {
 			encRefresh = existing.EncryptedRefreshToken
 		}
+		if existing.SyncMode != "" {
+			syncMode = existing.SyncMode
+		}
+		if existing.TargetCalendarID != "" {
+			targetCalID = existing.TargetCalendarID
+		}
 		syncCalendar = existing.SyncCalendar
 		scrapeGmail = existing.ScrapeGmail
+	} else if hasCalendarSync {
+		syncMode = SyncModeOneWayImport
 	}
 	_, err = s.store.UpsertGoogleIntegration(r.Context(), &GoogleIntegration{
 		ID:                    existingID,
@@ -278,6 +289,8 @@ func (s *Service) handleGoogleIntegrationCallback(w http.ResponseWriter, r *http
 		TokenExpiry:           &expiry,
 		SelectedCalendarID:    selectedID,
 		SelectedCalendarName:  selectedName,
+		SyncMode:              syncMode,
+		TargetCalendarID:      targetCalID,
 		SyncCalendar:          syncCalendar,
 		ScrapeGmail:           scrapeGmail,
 		GmailEnabled:          scrapeGmail,
@@ -359,11 +372,13 @@ func (s *Service) handleUpdateGoogleAccount(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	var req struct {
-		CalendarID   *string `json:"calendar_id"`
-		CalendarName *string `json:"calendar_name"`
-		SyncCalendar *bool   `json:"sync_calendar"`
-		ScrapeGmail  *bool   `json:"scrape_gmail"`
-		GmailEnabled *bool   `json:"gmail_enabled"`
+		CalendarID       *string `json:"calendar_id"`
+		CalendarName     *string `json:"calendar_name"`
+		SyncMode         *string `json:"sync_mode"`
+		TargetCalendarID *string `json:"target_calendar_id"`
+		SyncCalendar     *bool   `json:"sync_calendar"`
+		ScrapeGmail      *bool   `json:"scrape_gmail"`
+		GmailEnabled     *bool   `json:"gmail_enabled"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
@@ -379,6 +394,17 @@ func (s *Service) handleUpdateGoogleAccount(w http.ResponseWriter, r *http.Reque
 			g.SelectedCalendarName = strings.TrimSpace(*req.CalendarName)
 		}
 	}
+	if req.SyncMode != nil {
+		sm := strings.TrimSpace(*req.SyncMode)
+		if sm != SyncModeBidirectional && sm != SyncModeOneWayImport {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "sync_mode must be bidirectional_sync or one_way_import"})
+			return
+		}
+		g.SyncMode = sm
+	}
+	if req.TargetCalendarID != nil && strings.TrimSpace(*req.TargetCalendarID) != "" {
+		g.TargetCalendarID = strings.TrimSpace(*req.TargetCalendarID)
+	}
 	if req.SyncCalendar != nil {
 		g.SyncCalendar = *req.SyncCalendar
 	}
@@ -390,11 +416,13 @@ func (s *Service) handleUpdateGoogleAccount(w http.ResponseWriter, r *http.Reque
 		g.GmailEnabled = *req.GmailEnabled
 	}
 
-	// Ensure only one connected account drives the Shared Google Calendar bidirectional link at a time.
-	if g.SyncCalendar {
+	// Ensure only one connected account drives the bidirectional Shared Google Calendar link at a time
+	// (while allowing any number of one_way_import read-only Google calendar accounts).
+	if g.SyncCalendar && (g.SyncMode == "" || g.SyncMode == SyncModeBidirectional) {
+		g.SyncMode = SyncModeBidirectional
 		if all, lerr := s.store.ListGoogleIntegrations(r.Context()); lerr == nil {
 			for i := range all {
-				if all[i].ID != g.ID && all[i].SyncCalendar {
+				if all[i].ID != g.ID && all[i].SyncCalendar && (all[i].SyncMode == "" || all[i].SyncMode == SyncModeBidirectional) {
 					all[i].SyncCalendar = false
 					_, _ = s.store.UpsertGoogleIntegration(r.Context(), &all[i])
 				}
@@ -633,7 +661,7 @@ func (s *Service) getCalendarSyncIntegration(ctx context.Context) (*GoogleIntegr
 		return nil, err
 	}
 	for i := range accounts {
-		if accounts[i].SyncCalendar {
+		if accounts[i].SyncCalendar && (accounts[i].SyncMode == "" || accounts[i].SyncMode == SyncModeBidirectional) {
 			cp := accounts[i]
 			return &cp, nil
 		}
@@ -905,15 +933,244 @@ func (s *Service) DeleteEventFromGoogle(ctx context.Context, ev *Event) error {
 	return nil
 }
 
-// SyncGoogleCalendar pulls events from the selected shared Google Calendar into calendar.events
-// with external_id + etag + calendarAppEventId loop prevention.
-func (s *Service) SyncGoogleCalendar(ctx context.Context) (int, error) {
+// EnsureUserGoogleSubCalendar guarantees a dedicated secondary Google Calendar exists inside
+// the linked Sync Google Account for cal (e.g. "<User Name> (Calendar)"), auto-provisioning via
+// POST /calendar/v3/calendars when google_mirror_calendar_id is empty.
+func (s *Service) EnsureUserGoogleSubCalendar(ctx context.Context, cal *Calendar) (string, error) {
+	if cal == nil || cal.Kind == CalendarKindMain {
+		return "", ErrInvalidInput
+	}
+	if strings.TrimSpace(cal.GoogleMirrorCalendarID) != "" {
+		return cal.GoogleMirrorCalendarID, nil
+	}
 	g, token, err := s.getGoogleAccessToken(ctx)
+	if err != nil {
+		return "", err
+	}
+	if g == nil || !g.SyncCalendar {
+		return "", ErrNotFound
+	}
+	summary := strings.TrimSpace(cal.GoogleMirrorCalendarName)
+	if summary == "" {
+		baseName := strings.TrimSuffix(strings.TrimSpace(cal.Name), "'s Calendar")
+		if baseName == "" {
+			baseName = "User"
+		}
+		summary = baseName + " (Calendar)"
+	}
+	tz := "America/Chicago"
+	if cal.OwnerUserID != "" {
+		if prof, perr := s.store.GetProfileByUserID(ctx, cal.OwnerUserID); perr == nil && prof != nil && prof.Timezone != "" {
+			tz = prof.Timezone
+		}
+	}
+	rawBody, _ := json.Marshal(map[string]any{
+		"summary":  summary,
+		"timeZone": tz,
+	})
+	endpoint := s.endpoints.GoogleCalendarURL + "/calendars"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(rawBody))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("google create sub-calendar HTTP %d", resp.StatusCode)
+	}
+	var created struct {
+		ID      string `json:"id"`
+		Summary string `json:"summary"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&created); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(created.ID) == "" {
+		return "", errors.New("google create sub-calendar returned empty id")
+	}
+	cal.GoogleMirrorCalendarID = created.ID
+	if created.Summary != "" {
+		cal.GoogleMirrorCalendarName = created.Summary
+	} else {
+		cal.GoogleMirrorCalendarName = summary
+	}
+	_, _ = s.store.UpsertCalendar(ctx, cal)
+	return created.ID, nil
+}
+
+// PushEventToGoogleMirror pushes or updates an event inside a user's dedicated secondary Google
+// sub-calendar (inside the Sync Google Account), strictly separate from Main Shared Calendar,
+// respecting privacy_mode (busy_only vs full_title).
+func (s *Service) PushEventToGoogleMirror(ctx context.Context, ev *Event, cal *Calendar) error {
+	if ev == nil || cal == nil || cal.Kind == CalendarKindMain || !cal.MirrorToGoogle {
+		return nil
+	}
+	g, token, err := s.getGoogleAccessToken(ctx)
+	if errors.Is(err, ErrNotFound) || g == nil || !g.SyncCalendar {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	mirrorCalID, err := s.EnsureUserGoogleSubCalendar(ctx, cal)
+	if err != nil || mirrorCalID == "" {
+		return err
+	}
+
+	title := ev.Title
+	desc := ev.Description
+	loc := ev.Location
+	if cal.PrivacyMode == PrivacyModeBusyOnly || ev.Visibility == VisibilityBusyOnly {
+		if ev.Visibility == VisibilityBusyOnly && strings.TrimSpace(ev.Title) != "" {
+			title = ev.Title
+		} else {
+			title = "Busy — " + cal.Name
+		}
+		desc = ""
+		loc = ""
+	}
+	payload := map[string]any{
+		"summary":     title,
+		"description": desc,
+		"location":    loc,
+		"extendedProperties": map[string]any{
+			"private": map[string]string{
+				"calendarAppEventId": ev.ID,
+				"calendarAppManaged": "1",
+				"calendarAppMirror":  cal.ID,
+			},
+		},
+	}
+	if ev.AllDay {
+		payload["start"] = map[string]string{"date": ev.StartAt.UTC().Format("2006-01-02")}
+		payload["end"] = map[string]string{"date": ev.EndAt.UTC().Format("2006-01-02")}
+	} else {
+		payload["start"] = map[string]string{"dateTime": ev.StartAt.UTC().Format(time.RFC3339), "timeZone": ev.Timezone}
+		payload["end"] = map[string]string{"dateTime": ev.EndAt.UTC().Format(time.RFC3339), "timeZone": ev.Timezone}
+	}
+	if strings.TrimSpace(ev.RRule) != "" {
+		rr := strings.TrimSpace(ev.RRule)
+		if !strings.HasPrefix(strings.ToUpper(rr), "RRULE:") {
+			rr = "RRULE:" + rr
+		}
+		payload["recurrence"] = []string{rr}
+	}
+	rawBody, _ := json.Marshal(payload)
+
+	calEsc := url.PathEscape(mirrorCalID)
+	method := http.MethodPost
+	endpoint := fmt.Sprintf("%s/calendars/%s/events", s.endpoints.GoogleCalendarURL, calEsc)
+	if ev.GoogleMirrorEventID != "" && (ev.GoogleMirrorCalendarID == "" || ev.GoogleMirrorCalendarID == mirrorCalID) {
+		method = http.MethodPatch
+		endpoint = fmt.Sprintf("%s/calendars/%s/events/%s", s.endpoints.GoogleCalendarURL, calEsc, url.PathEscape(ev.GoogleMirrorEventID))
+	}
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(rawBody))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("google mirror push HTTP %d", resp.StatusCode)
+	}
+	var created gcalEventPayload
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 128<<10)).Decode(&created); err == nil && created.ID != "" {
+		ev.GoogleMirrorEventID = created.ID
+		ev.GoogleMirrorCalendarID = mirrorCalID
+		_, _ = s.store.UpdateEvent(ctx, ev)
+	}
+	return nil
+}
+
+// DeleteEventFromGoogleMirror removes a mirrored event from a user's dedicated secondary Google sub-calendar.
+func (s *Service) DeleteEventFromGoogleMirror(ctx context.Context, ev *Event) error {
+	if ev == nil || ev.GoogleMirrorEventID == "" || ev.GoogleMirrorCalendarID == "" {
+		return nil
+	}
+	g, token, err := s.getGoogleAccessToken(ctx)
+	if errors.Is(err, ErrNotFound) || g == nil || !g.SyncCalendar {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	endpoint := fmt.Sprintf("%s/calendars/%s/events/%s", s.endpoints.GoogleCalendarURL, url.PathEscape(ev.GoogleMirrorCalendarID), url.PathEscape(ev.GoogleMirrorEventID))
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNotFound && resp.StatusCode != http.StatusGone {
+		return fmt.Errorf("google mirror delete HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// SyncGoogleCalendar pulls events from the bidirectional Sync Google Calendar AND any
+// one-way read-only Google Import Calendars (which NEVER write back to their source Google calendar).
+func (s *Service) SyncGoogleCalendar(ctx context.Context) (int, error) {
+	accounts, err := s.store.ListGoogleIntegrations(ctx)
+	if err != nil {
+		return 0, err
+	}
+	totalSynced := 0
+	foundAny := false
+	var firstErr error
+	for i := range accounts {
+		acct := accounts[i]
+		if !acct.SyncCalendar || acct.SelectedCalendarID == "" {
+			continue
+		}
+		foundAny = true
+		n, serr := s.syncSingleGoogleCalendarAccount(ctx, &acct)
+		if serr != nil {
+			if firstErr == nil {
+				firstErr = serr
+			}
+			continue
+		}
+		totalSynced += n
+	}
+	if !foundAny {
+		return 0, ErrNotFound
+	}
+	if totalSynced == 0 && firstErr != nil {
+		return 0, firstErr
+	}
+	return totalSynced, nil
+}
+
+func (s *Service) syncSingleGoogleCalendarAccount(ctx context.Context, acct *GoogleIntegration) (int, error) {
+	g, token, err := s.getGoogleAccessTokenFor(ctx, acct)
 	if err != nil {
 		return 0, err
 	}
 	if g.SelectedCalendarID == "" {
 		return 0, errors.New("no google calendar selected")
+	}
+	isOneWayImport := g.SyncMode == SyncModeOneWayImport
+	targetCalID := MainCalendarID
+	if isOneWayImport && strings.TrimSpace(g.TargetCalendarID) != "" {
+		targetCalID = strings.TrimSpace(g.TargetCalendarID)
+	}
+	var targetCal *Calendar
+	if targetCalID != MainCalendarID {
+		targetCal, _ = s.store.GetCalendar(ctx, targetCalID)
 	}
 
 	now := s.nowFn()
@@ -1020,8 +1277,12 @@ func (s *Service) SyncGoogleCalendar(ctx context.Context) (int, error) {
 			if g.GoogleEmail != "" {
 				creatorName = g.GoogleEmail
 			}
-			_, _ = s.store.CreateEvent(ctx, &Event{
-				CalendarID:         MainCalendarID,
+			ownerUID := g.UserID
+			if targetCal != nil && targetCal.OwnerUserID != "" {
+				ownerUID = targetCal.OwnerUserID
+			}
+			createdEv, cerr := s.store.CreateEvent(ctx, &Event{
+				CalendarID:         targetCalID,
 				Title:              title,
 				Description:        item.Description,
 				Location:           item.Location,
@@ -1036,13 +1297,18 @@ func (s *Service) SyncGoogleCalendar(ctx context.Context) (int, error) {
 				ExternalID:         item.ID,
 				ExternalETag:       item.ETag,
 				ExternalCalendarID: g.SelectedCalendarID,
-				OwnerUserID:        g.UserID,
+				OwnerUserID:        ownerUID,
 				CreatedBy:          g.UserID,
 				CreatedByUserID:    g.UserID,
 				CreatedByName:      creatorName,
 				CreatedByEmail:     g.GoogleEmail,
 				Status:             EventStatusConfirmed,
 			})
+			// If this is a one-way Google Import Calendar scoped to a user's personal calendar,
+			// mirror into THAT user's dedicated sub-calendar inside the Sync Google Account!
+			if cerr == nil && createdEv != nil && isOneWayImport && targetCal != nil && targetCal.MirrorToGoogle && s.pushMirrorHook != nil {
+				_ = s.pushMirrorHook(ctx, createdEv, targetCal)
+			}
 		}
 		synced++
 	}

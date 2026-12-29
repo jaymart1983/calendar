@@ -47,14 +47,16 @@ func (s *Service) handleImportParse(w http.ResponseWriter, r *http.Request) {
 		tz = "America/Chicago"
 	}
 
-	candidates, err := s.parseScheduleImageWithGemini(r.Context(), imgBytes, mimeType, tz, prof.IsContributor())
+	_, acting := realAdminFromContext(r.Context())
+	isUserPersonal := prof.IsContributor() || acting
+	candidates, err := s.parseScheduleImageWithGemini(r.Context(), imgBytes, mimeType, tz, isUserPersonal)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 		return
 	}
 
-	// Only household users receive household conflict annotations (collaborators NEVER see private household details!).
-	if prof.IsHousehold() {
+	// Only household users (not acting as a scoped user) receive household conflict annotations.
+	if prof.IsHousehold() && !acting {
 		allEvents, _ := s.store.ListEvents(r.Context(), EventFilter{CalendarID: MainCalendarID, IncludeApprovedMain: true})
 		for i := range candidates {
 			st, err1 := time.Parse(time.RFC3339, strings.TrimSpace(candidates[i].StartAt))
@@ -66,7 +68,7 @@ func (s *Service) handleImportParse(w http.ResponseWriter, r *http.Request) {
 	}
 
 	target := "main_calendar"
-	if prof.IsContributor() {
+	if isUserPersonal {
 		target = "collaborator_calendar"
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -90,9 +92,10 @@ func (s *Service) handleImportCommit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// STRICT scoping: collaborators commit EXCLUSIVELY to their own separate collaborator calendar
-	// (never mixing into Main Shared Calendar or pushing to shared Google Calendar).
-	if prof.IsContributor() {
+	// STRICT scoping: collaborators (and Admins acting as a managed user) commit EXCLUSIVELY
+	// to that user's separate personal calendar (and optionally mirror to their Google sub-calendar).
+	_, acting := realAdminFromContext(r.Context())
+	if prof.IsContributor() || acting {
 		ownCal, err := s.ensureCollaboratorCalendar(r.Context(), prof)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "ensure_calendar_failed"})

@@ -408,11 +408,11 @@ func TestPR8_MultiGoogleAccountsIndependentTogglesAndCollaborator403(t *testing.
 	if !acct1.SyncCalendar || acct2.SyncCalendar {
 		t.Fatalf("expected only first account sync_calendar=true initially: acct1=%v acct2=%v", acct1.SyncCalendar, acct2.SyncCalendar)
 	}
-	if !acct1.ScrapeGmail || !acct2.ScrapeGmail {
-		t.Fatalf("expected both accounts scrape_gmail=true: acct1=%v acct2=%v", acct1.ScrapeGmail, acct2.ScrapeGmail)
+	if acct1.ScrapeGmail || acct2.ScrapeGmail {
+		t.Fatalf("PR #9 rule: scrape_gmail must default to false on connect: acct1=%v acct2=%v", acct1.ScrapeGmail, acct2.ScrapeGmail)
 	}
 
-	// Independently switch sync_calendar to acct2 and disable scrape_gmail on acct1.
+	// Independently switch sync_calendar to acct2 and opt-in scrape_gmail on acct2 ONLY.
 	reqPatch1 := httptest.NewRequest(http.MethodPatch, "/api/integrations/google/accounts/"+acct1.ID, strings.NewReader(`{"scrape_gmail":false}`))
 	reqPatch1.AddCookie(adminCookie)
 	recPatch1 := httptest.NewRecorder()
@@ -420,7 +420,7 @@ func TestPR8_MultiGoogleAccountsIndependentTogglesAndCollaborator403(t *testing.
 	if recPatch1.Code != http.StatusOK {
 		t.Fatalf("patch acct1 = %d", recPatch1.Code)
 	}
-	reqPatch2 := httptest.NewRequest(http.MethodPatch, "/api/integrations/google/accounts/"+acct2.ID, strings.NewReader(`{"sync_calendar":true,"calendar_id":"shared2@group.calendar.google.com","calendar_name":"Shared 2"}`))
+	reqPatch2 := httptest.NewRequest(http.MethodPatch, "/api/integrations/google/accounts/"+acct2.ID, strings.NewReader(`{"sync_calendar":true,"sync_mode":"bidirectional_sync","scrape_gmail":true,"calendar_id":"shared2@group.calendar.google.com","calendar_name":"Shared 2"}`))
 	reqPatch2.AddCookie(adminCookie)
 	recPatch2 := httptest.NewRecorder()
 	h.mux.ServeHTTP(recPatch2, reqPatch2)

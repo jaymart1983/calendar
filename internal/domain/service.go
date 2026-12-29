@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -61,9 +62,11 @@ type Service struct {
 	gOAuthStates   *googleOAuthStateStore
 
 	// Pluggable hooks wired by sync/integration subsystems
-	pushEventHook   func(ctx context.Context, ev *Event) error
-	deleteEventHook func(ctx context.Context, ev *Event) error
-	triggerSyncHook func(ctx context.Context) (map[string]any, error)
+	pushEventHook    func(ctx context.Context, ev *Event) error
+	deleteEventHook  func(ctx context.Context, ev *Event) error
+	pushMirrorHook   func(ctx context.Context, ev *Event, cal *Calendar) error
+	deleteMirrorHook func(ctx context.Context, ev *Event) error
+	triggerSyncHook  func(ctx context.Context) (map[string]any, error)
 }
 
 // NewService creates a new Calendar domain service.
@@ -101,6 +104,8 @@ func NewService(opts Options) *Service {
 	}
 	svc.pushEventHook = svc.PushEventToGoogle
 	svc.deleteEventHook = svc.DeleteEventFromGoogle
+	svc.pushMirrorHook = svc.PushEventToGoogleMirror
+	svc.deleteMirrorHook = svc.DeleteEventFromGoogleMirror
 	svc.triggerSyncHook = svc.TriggerFullSync
 	return svc
 }
@@ -138,6 +143,8 @@ func (s *Service) Register(mux *http.ServeMux, mcpSrv *mcp.Server) {
 	if mux != nil {
 		mux.Handle("GET /api/calendar/me", s.authSvc.RequireAuth(http.HandlerFunc(s.handleMe)))
 		mux.Handle("GET /api/calendar/calendars", s.requireProfile(http.HandlerFunc(s.handleListCalendars)))
+		mux.Handle("PATCH /api/calendar/calendars/{id}", s.requireProfile(http.HandlerFunc(s.handleUpdateCalendar)))
+		mux.Handle("POST /api/calendar/calendars/{id}/provision-google-subcalendar", s.requireAdmin(http.HandlerFunc(s.handleProvisionGoogleSubCalendar)))
 		mux.Handle("GET /api/calendar/events", s.requireProfile(http.HandlerFunc(s.handleListEvents)))
 		mux.Handle("POST /api/calendar/events", s.requireProfile(http.HandlerFunc(s.handleCreateEvent)))
 		mux.Handle("GET /api/calendar/events/{id}", s.requireProfile(http.HandlerFunc(s.handleGetEvent)))
@@ -253,6 +260,7 @@ func (s *Service) ResolveProfile(ctx context.Context, u *auth.User) (*Profile, e
 }
 
 type profileCtxKey struct{}
+type realAdminCtxKey struct{}
 
 func withProfile(ctx context.Context, p *Profile) context.Context {
 	return context.WithValue(ctx, profileCtxKey{}, p)
@@ -263,16 +271,74 @@ func profileFromContext(ctx context.Context) (*Profile, bool) {
 	return p, ok && p != nil
 }
 
+func withRealAdmin(ctx context.Context, p *Profile) context.Context {
+	return context.WithValue(ctx, realAdminCtxKey{}, p)
+}
+
+func realAdminFromContext(ctx context.Context) (*Profile, bool) {
+	p, ok := ctx.Value(realAdminCtxKey{}).(*Profile)
+	return p, ok && p != nil
+}
+
+// resolveEffectiveProfile enforces Admin-only Switch-To-User (X-Act-As-User) impersonation.
+// Non-admins sending X-Act-As-User ALWAYS receive ErrForbidden (403).
+func (s *Service) resolveEffectiveProfile(r *http.Request, realProf *Profile) (*Profile, *Profile, error) {
+	actAsID := strings.TrimSpace(r.Header.Get("X-Act-As-User"))
+	if actAsID == "" {
+		return realProf, nil, nil
+	}
+	if realProf == nil || !realProf.IsAdmin() {
+		return nil, nil, ErrForbidden
+	}
+	if actAsID == realProf.UserID {
+		return realProf, nil, nil
+	}
+	target, err := s.store.GetProfileByUserID(r.Context(), actAsID)
+	if err != nil {
+		return nil, nil, ErrNotFound
+	}
+	if !target.Active {
+		return nil, nil, ErrForbidden
+	}
+	return target, realProf, nil
+}
+
+// auditCreatorProvenance computes creator attribution, recording "<Admin> (for <User>)" when
+// an admin creates an event while acting as another user profile.
+func auditCreatorProvenance(ctx context.Context, actingProf *Profile) (userID, name, email string) {
+	if realAdmin, ok := realAdminFromContext(ctx); ok && actingProf != nil && realAdmin.UserID != actingProf.UserID {
+		return realAdmin.UserID, fmt.Sprintf("%s (for %s)", profileDisplayName(realAdmin), profileDisplayName(actingProf)), realAdmin.Email
+	}
+	if actingProf == nil {
+		return "", "", ""
+	}
+	return actingProf.UserID, profileDisplayName(actingProf), actingProf.Email
+}
+
 // requireHousehold enforces authenticated household admin or member access (blocks contributors with 403).
+// Admins using X-Act-As-User remain authorized as admins while passing the acting profile in context.
 func (s *Service) requireHousehold(next http.Handler) http.Handler {
 	return s.authSvc.RequireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		u, _ := auth.UserFromContext(r.Context())
-		p, err := s.ResolveProfile(r.Context(), u)
-		if err != nil || !p.IsHousehold() {
+		realProf, err := s.ResolveProfile(r.Context(), u)
+		if err != nil || !realProf.IsHousehold() {
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "household_access_required"})
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(withProfile(r.Context(), p)))
+		effProf, realAdmin, err := s.resolveEffectiveProfile(r, realProf)
+		if errors.Is(err, ErrForbidden) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "admin_act_as_required"})
+			return
+		}
+		if errors.Is(err, ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "act_as_user_not_found"})
+			return
+		}
+		ctx := withProfile(r.Context(), effProf)
+		if realAdmin != nil {
+			ctx = withRealAdmin(ctx, realAdmin)
+		}
+		next.ServeHTTP(w, r.WithContext(ctx))
 	}))
 }
 
@@ -280,25 +346,51 @@ func (s *Service) requireHousehold(next http.Handler) http.Handler {
 func (s *Service) requireAdmin(next http.Handler) http.Handler {
 	return s.authSvc.RequireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		u, _ := auth.UserFromContext(r.Context())
-		p, err := s.ResolveProfile(r.Context(), u)
-		if err != nil || !p.IsAdmin() {
+		realProf, err := s.ResolveProfile(r.Context(), u)
+		if err != nil || !realProf.IsAdmin() {
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "admin_access_required"})
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(withProfile(r.Context(), p)))
+		effProf, realAdmin, err := s.resolveEffectiveProfile(r, realProf)
+		if errors.Is(err, ErrForbidden) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "admin_act_as_required"})
+			return
+		}
+		if errors.Is(err, ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "act_as_user_not_found"})
+			return
+		}
+		ctx := withProfile(r.Context(), effProf)
+		if realAdmin != nil {
+			ctx = withRealAdmin(ctx, realAdmin)
+		}
+		next.ServeHTTP(w, r.WithContext(ctx))
 	}))
 }
 
-// requireContributor enforces authenticated contributor (or household) access scoped to own contributor data.
+// requireProfile enforces authenticated profile access (with strict admin-only X-Act-As-User support).
 func (s *Service) requireProfile(next http.Handler) http.Handler {
 	return s.authSvc.RequireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		u, _ := auth.UserFromContext(r.Context())
-		p, err := s.ResolveProfile(r.Context(), u)
+		realProf, err := s.ResolveProfile(r.Context(), u)
 		if err != nil {
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "profile_unavailable"})
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(withProfile(r.Context(), p)))
+		effProf, realAdmin, err := s.resolveEffectiveProfile(r, realProf)
+		if errors.Is(err, ErrForbidden) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "admin_act_as_required"})
+			return
+		}
+		if errors.Is(err, ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "act_as_user_not_found"})
+			return
+		}
+		ctx := withProfile(r.Context(), effProf)
+		if realAdmin != nil {
+			ctx = withRealAdmin(ctx, realAdmin)
+		}
+		next.ServeHTTP(w, r.WithContext(ctx))
 	}))
 }
 
@@ -311,38 +403,58 @@ func (s *Service) ensureCollaboratorCalendar(ctx context.Context, prof *Profile)
 	}
 	name := strings.TrimSpace(prof.DisplayName)
 	if name == "" {
-		name = "Collaborator"
+		name = "User"
 	}
 	color := prof.Color
 	if color == "" {
 		color = "#9333ea"
 	}
 	return s.store.UpsertCalendar(ctx, &Calendar{
-		ID:          "cal_" + prof.UserID,
-		Name:        name + "'s Calendar",
-		Kind:        CalendarKindCollaborator,
-		OwnerUserID: prof.UserID,
-		Color:       color,
+		ID:             "cal_" + prof.UserID,
+		Name:           name + "'s Calendar",
+		Kind:           CalendarKindCollaborator,
+		OwnerUserID:    prof.UserID,
+		OwnerProfileID: prof.UserID,
+		CalendarKind:   CalendarTypeUserPersonal,
+		SyncMode:       SyncModeOneWayImport,
+		MirrorToGoogle: true,
+		BlocksBooking:  true,
+		PrivacyMode:    PrivacyModeFullTitle,
+		Color:          color,
 	})
 }
 
 func (s *Service) handleMe(w http.ResponseWriter, r *http.Request) {
 	u, _ := auth.UserFromContext(r.Context())
-	p, err := s.ResolveProfile(r.Context(), u)
+	realProf, err := s.ResolveProfile(r.Context(), u)
 	if err != nil {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "profile_forbidden"})
 		return
 	}
+	p, realAdmin, err := s.resolveEffectiveProfile(r, realProf)
+	if errors.Is(err, ErrForbidden) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "admin_act_as_required"})
+		return
+	}
+	if errors.Is(err, ErrNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "act_as_user_not_found"})
+		return
+	}
 	var pendingTriage int
 	var ownCalendarID string
-	if p.IsHousehold() {
+	if p.IsHousehold() && realAdmin == nil {
 		ownCalendarID = MainCalendarID
 		if items, err := s.store.ListTriageItems(r.Context(), TriageStatusPending); err == nil {
 			pendingTriage = len(items)
 		}
-	} else if p.IsContributor() {
+	} else {
 		if cal, err := s.ensureCollaboratorCalendar(r.Context(), p); err == nil && cal != nil {
 			ownCalendarID = cal.ID
+		}
+		if realAdmin != nil {
+			if items, err := s.store.ListTriageItems(r.Context(), TriageStatusPending); err == nil {
+				pendingTriage = len(items)
+			}
 		}
 	}
 	access := p.MainCalendarAccess
@@ -352,21 +464,35 @@ func (s *Service) handleMe(w http.ResponseWriter, r *http.Request) {
 	if p.IsHousehold() {
 		access = AccessFullDetails
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"profile":              p,
 		"is_household":         p.IsHousehold(),
 		"is_admin":             p.IsAdmin(),
-		"is_collaborator":      p.IsContributor(),
+		"real_is_admin":        realProf.IsAdmin(),
+		"real_admin_name":      profileDisplayName(realProf),
+		"acting_as":            realAdmin != nil,
+		"is_collaborator":      p.IsContributor() || (realAdmin != nil && !p.IsAdmin()),
 		"is_contributor":       p.IsContributor(),
 		"own_calendar_id":      ownCalendarID,
 		"main_calendar_access": access,
 		"pending_triage":       pendingTriage,
-	})
+	}
+	if realAdmin != nil {
+		resp["acting_as_user"] = map[string]any{
+			"user_id":      p.UserID,
+			"display_name": profileDisplayName(p),
+			"email":        p.Email,
+			"domain_role":  p.DomainRole,
+			"color":        p.Color,
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Service) handleListCalendars(w http.ResponseWriter, r *http.Request) {
 	prof, _ := profileFromContext(r.Context())
-	if prof.IsHousehold() {
+	realAdmin, acting := realAdminFromContext(r.Context())
+	if prof.IsHousehold() && !acting {
 		// Ensure all active collaborator profiles have a calendar row.
 		if collabs, err := s.store.ListProfiles(r.Context(), RoleContributor); err == nil {
 			for i := range collabs {
@@ -386,7 +512,7 @@ func (s *Service) handleListCalendars(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Collaborator sees ONLY their own personal calendar + optionally Main Shared Calendar if access != none.
+	// Collaborator (or Admin acting as a managed user) sees that user's personal calendar + Main Shared Calendar if permitted.
 	ownCal, err := s.ensureCollaboratorCalendar(r.Context(), prof)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "ensure_calendar_failed"})
@@ -400,14 +526,24 @@ func (s *Service) handleListCalendars(w http.ResponseWriter, r *http.Request) {
 	if !IsValidMainCalendarAccess(access) {
 		access = AccessAvailabilityOnly
 	}
+	if prof.IsHousehold() || realAdmin != nil {
+		if prof.IsHousehold() {
+			access = AccessFullDetails
+		}
+	}
 	if access != AccessNone {
 		mainCal, err := s.store.GetCalendar(r.Context(), MainCalendarID)
 		if err != nil {
 			mainCal = &Calendar{
-				ID:    MainCalendarID,
-				Name:  "Main Shared Calendar",
-				Kind:  CalendarKindMain,
-				Color: "#2563eb",
+				ID:             MainCalendarID,
+				Name:           "Main Shared Calendar",
+				Kind:           CalendarKindMain,
+				CalendarKind:   CalendarTypeSyncMain,
+				SyncMode:       SyncModeBidirectional,
+				MirrorToGoogle: true,
+				BlocksBooking:  true,
+				PrivacyMode:    PrivacyModeFullTitle,
+				Color:          "#2563eb",
 			}
 		}
 		mainCal.Writable = false
@@ -417,13 +553,124 @@ func (s *Service) handleListCalendars(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"calendars": out})
 }
 
+func (s *Service) handleUpdateCalendar(w http.ResponseWriter, r *http.Request) {
+	prof, _ := profileFromContext(r.Context())
+	realAdmin, _ := realAdminFromContext(r.Context())
+	id := strings.TrimSpace(r.PathValue("id"))
+	cal, err := s.store.GetCalendar(r.Context(), id)
+	if errors.Is(err, ErrNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "calendar_not_found"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "get_calendar_failed"})
+		return
+	}
+	isAdmin := prof.IsAdmin() || (realAdmin != nil && realAdmin.IsAdmin())
+	isOwn := cal.OwnerUserID != "" && cal.OwnerUserID == prof.UserID
+	if !isAdmin && !isOwn {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
+		return
+	}
+
+	var req struct {
+		Name                     *string `json:"name"`
+		Color                    *string `json:"color"`
+		GoogleMirrorCalendarID   *string `json:"google_mirror_calendar_id"`
+		GoogleMirrorCalendarName *string `json:"google_mirror_calendar_name"`
+		MirrorToGoogle           *bool   `json:"mirror_to_google"`
+		BlocksBooking            *bool   `json:"blocks_booking"`
+		PrivacyMode              *string `json:"privacy_mode"`
+		SyncMode                 *string `json:"sync_mode"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
+		return
+	}
+	if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
+		cal.Name = strings.TrimSpace(*req.Name)
+	}
+	if req.Color != nil && strings.TrimSpace(*req.Color) != "" {
+		cal.Color = strings.TrimSpace(*req.Color)
+	}
+	if req.GoogleMirrorCalendarID != nil && isAdmin {
+		cal.GoogleMirrorCalendarID = strings.TrimSpace(*req.GoogleMirrorCalendarID)
+	}
+	if req.GoogleMirrorCalendarName != nil && isAdmin {
+		cal.GoogleMirrorCalendarName = strings.TrimSpace(*req.GoogleMirrorCalendarName)
+	}
+	if req.MirrorToGoogle != nil {
+		cal.MirrorToGoogle = *req.MirrorToGoogle
+	}
+	if req.BlocksBooking != nil && isAdmin {
+		cal.BlocksBooking = *req.BlocksBooking
+	}
+	if req.PrivacyMode != nil {
+		pm := strings.TrimSpace(*req.PrivacyMode)
+		if pm != PrivacyModeBusyOnly && pm != PrivacyModeFullTitle {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "privacy_mode must be busy_only or full_title"})
+			return
+		}
+		cal.PrivacyMode = pm
+	}
+	if req.SyncMode != nil && isAdmin {
+		sm := strings.TrimSpace(*req.SyncMode)
+		if sm != SyncModeBidirectional && sm != SyncModeOneWayImport {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid sync_mode"})
+			return
+		}
+		cal.SyncMode = sm
+	}
+	updated, err := s.store.UpsertCalendar(r.Context(), cal)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "update_calendar_failed"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"calendar": updated})
+}
+
+func (s *Service) handleProvisionGoogleSubCalendar(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	cal, err := s.store.GetCalendar(r.Context(), id)
+	if errors.Is(err, ErrNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "calendar_not_found"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "get_calendar_failed"})
+		return
+	}
+	if cal.Kind == CalendarKindMain {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "cannot_provision_subcalendar_for_main"})
+		return
+	}
+	gid, err := s.EnsureUserGoogleSubCalendar(r.Context(), cal)
+	if errors.Is(err, ErrNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "sync_google_account_not_connected"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		return
+	}
+	updated, _ := s.store.GetCalendar(r.Context(), cal.ID)
+	if updated == nil {
+		updated = cal
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"calendar":                  updated,
+		"google_mirror_calendar_id": gid,
+	})
+}
+
 func (s *Service) handleListEvents(w http.ResponseWriter, r *http.Request) {
 	prof, _ := profileFromContext(r.Context())
 	start, end := parseQueryRange(r, s.nowFn())
 	source := strings.TrimSpace(r.URL.Query().Get("source"))
 	calID := strings.TrimSpace(r.URL.Query().Get("calendar_id"))
 
-	if prof.IsHousehold() {
+	_, acting := realAdminFromContext(r.Context())
+	if prof.IsHousehold() && !acting {
 		raw, err := s.store.ListEvents(r.Context(), EventFilter{
 			CalendarID:          calID,
 			IncludeApprovedMain: calID == MainCalendarID,
@@ -548,7 +795,8 @@ func (s *Service) handleGetEvent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.enrichEventProvenance(r.Context(), ev)
-	if prof.IsHousehold() {
+	_, acting := realAdminFromContext(r.Context())
+	if prof.IsHousehold() && !acting {
 		ev.ReadOnly = ev.CalendarID != MainCalendarID && ev.CalendarID != ""
 		writeJSON(w, http.StatusOK, map[string]any{"event": ev})
 		return
@@ -595,7 +843,8 @@ func (s *Service) handleCreateEvent(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
 		return
 	}
-	if prof.IsContributor() {
+	_, acting := realAdminFromContext(r.Context())
+	if prof.IsContributor() || acting {
 		ev, err := s.createCollaboratorEvent(r.Context(), prof, req)
 		if errors.Is(err, ErrForbidden) {
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "collaborators can only create events on their own personal calendar"})
@@ -662,8 +911,10 @@ func (s *Service) createCollaboratorEvent(ctx context.Context, prof *Profile, re
 	if req.Source == SourceAIScreenshot {
 		src = SourceAIScreenshot
 	}
-	// Saved strictly to collaborator's own calendar with approved_for_main=false —
-	// NEVER pushed to shared Google Calendar until a household admin explicitly approves it.
+	// Saved strictly to user's own personal calendar with approved_for_main=false —
+	// NEVER pushed to Main Shared Google Calendar until admin approves it,
+	// while optionally mirroring to THAT user's dedicated secondary Google sub-calendar!
+	creatorUID, creatorName, creatorEmail := auditCreatorProvenance(ctx, prof)
 	created, err := s.store.CreateEvent(ctx, &Event{
 		CalendarID:      ownCal.ID,
 		Title:           title,
@@ -678,16 +929,21 @@ func (s *Service) createCollaboratorEvent(ctx context.Context, prof *Profile, re
 		Visibility:      VisibilityContributorOnly,
 		ShareVisibility: ShareVisibilityFullDetails,
 		OwnerUserID:     prof.UserID,
-		CreatedBy:       prof.UserID,
-		CreatedByUserID: prof.UserID,
-		CreatedByName:   profileDisplayName(prof),
-		CreatedByEmail:  prof.Email,
+		CreatedBy:       creatorUID,
+		CreatedByUserID: creatorUID,
+		CreatedByName:   creatorName,
+		CreatedByEmail:  creatorEmail,
 		ApprovedForMain: false,
 		Status:          EventStatusConfirmed,
 		Metadata:        req.Metadata,
 	})
 	if err != nil {
 		return nil, err
+	}
+	if ownCal.MirrorToGoogle && s.pushMirrorHook != nil {
+		if err := s.pushMirrorHook(ctx, created, ownCal); err != nil {
+			s.logger.Warn("google mirror push failed after user event create", "event_id", created.ID, "err", err)
+		}
 	}
 	s.enrichEventProvenance(ctx, created)
 	return created, nil
@@ -737,12 +993,12 @@ func (s *Service) createHouseholdEvent(ctx context.Context, prof *Profile, req e
 		}
 	}
 	ownerID := ""
-	creatorName := ""
-	creatorEmail := ""
 	if prof != nil {
 		ownerID = prof.UserID
-		creatorName = profileDisplayName(prof)
-		creatorEmail = prof.Email
+	}
+	creatorUID, creatorName, creatorEmail := auditCreatorProvenance(ctx, prof)
+	if creatorUID == "" {
+		creatorUID = ownerID
 	}
 	created, err := s.store.CreateEvent(ctx, &Event{
 		CalendarID:      MainCalendarID,
@@ -758,8 +1014,8 @@ func (s *Service) createHouseholdEvent(ctx context.Context, prof *Profile, req e
 		Visibility:      vis,
 		ShareVisibility: shareVis,
 		OwnerUserID:     ownerID,
-		CreatedBy:       ownerID,
-		CreatedByUserID: ownerID,
+		CreatedBy:       creatorUID,
+		CreatedByUserID: creatorUID,
 		CreatedByName:   creatorName,
 		CreatedByEmail:  creatorEmail,
 		Status:          EventStatusConfirmed,
@@ -790,7 +1046,8 @@ func (s *Service) handleUpdateEvent(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "get_event_failed"})
 		return
 	}
-	if prof.IsContributor() {
+	_, acting := realAdminFromContext(r.Context())
+	if prof.IsContributor() || acting {
 		ownCal, cerr := s.ensureCollaboratorCalendar(r.Context(), prof)
 		if cerr != nil || existing.CalendarID != ownCal.ID || existing.OwnerUserID != prof.UserID {
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
@@ -870,6 +1127,13 @@ func (s *Service) handleUpdateEvent(w http.ResponseWriter, r *http.Request) {
 	if s.pushEventHook != nil && onMain {
 		if err := s.pushEventHook(r.Context(), updated); err != nil {
 			s.logger.Warn("google calendar push failed after update", "event_id", updated.ID, "err", err)
+		}
+	}
+	if updated.CalendarID != "" && updated.CalendarID != MainCalendarID && s.pushMirrorHook != nil {
+		if cal, cerr := s.store.GetCalendar(r.Context(), updated.CalendarID); cerr == nil && cal != nil && cal.MirrorToGoogle {
+			if err := s.pushMirrorHook(r.Context(), updated, cal); err != nil {
+				s.logger.Warn("google mirror push failed after update", "event_id", updated.ID, "err", err)
+			}
 		}
 	}
 	if onMain {
@@ -955,7 +1219,8 @@ func (s *Service) handleDeleteEvent(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "get_event_failed"})
 		return
 	}
-	if prof.IsContributor() {
+	_, acting := realAdminFromContext(r.Context())
+	if prof.IsContributor() || acting {
 		ownCal, cerr := s.ensureCollaboratorCalendar(r.Context(), prof)
 		if cerr != nil || existing.CalendarID != ownCal.ID || existing.OwnerUserID != prof.UserID {
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
@@ -973,6 +1238,11 @@ func (s *Service) handleDeleteEvent(w http.ResponseWriter, r *http.Request) {
 	if s.deleteEventHook != nil && (existing.ExternalID != "" || existing.MainGoogleEventID != "") && onMain {
 		if err := s.deleteEventHook(r.Context(), existing); err != nil {
 			s.logger.Warn("google calendar delete failed", "event_id", existing.ID, "err", err)
+		}
+	}
+	if s.deleteMirrorHook != nil && existing.GoogleMirrorEventID != "" {
+		if err := s.deleteMirrorHook(r.Context(), existing); err != nil {
+			s.logger.Warn("google mirror delete failed", "event_id", existing.ID, "err", err)
 		}
 	}
 	if onMain {
@@ -1103,12 +1373,7 @@ func (s *Service) handleFreeSlots(w http.ResponseWriter, r *http.Request) {
 	if tz == "" && prof != nil {
 		tz = prof.Timezone
 	}
-	events, err := s.store.ListEvents(r.Context(), EventFilter{
-		CalendarID:          MainCalendarID,
-		IncludeApprovedMain: true,
-		Start:               start.Add(-24 * time.Hour),
-		End:                 end.Add(24 * time.Hour),
-	})
+	events, err := s.listBookingBlockingEvents(r.Context(), start.Add(-24*time.Hour), end.Add(24*time.Hour))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "free_slots_failed"})
 		return
@@ -1119,6 +1384,63 @@ func (s *Service) handleFreeSlots(w http.ResponseWriter, r *http.Request) {
 		"duration_minutes": duration,
 		"timezone":         tz,
 	})
+}
+
+// listBookingBlockingEvents returns all events that should block Main availability & public bookings:
+// Main Shared Calendar events (excluding feeds with blocks_booking=false), admin-approved collaborator
+// events, and one-way imported events on user calendars where both calendar & feed have blocks_booking=true.
+func (s *Service) listBookingBlockingEvents(ctx context.Context, start, end time.Time) ([]Event, error) {
+	all, err := s.store.ListEvents(ctx, EventFilter{
+		Start: start,
+		End:   end,
+	})
+	if err != nil {
+		return nil, err
+	}
+	calByID := map[string]Calendar{}
+	if cals, err := s.store.ListCalendars(ctx); err == nil {
+		for _, c := range cals {
+			calByID[c.ID] = c
+		}
+	}
+	feedByID := map[string]ICSFeed{}
+	if feeds, err := s.store.ListICSFeeds(ctx); err == nil {
+		for _, f := range feeds {
+			feedByID[f.ID] = f
+		}
+	}
+
+	out := make([]Event, 0, len(all))
+	for _, ev := range all {
+		// Respect feed-level blocks_booking toggle if this event came from an ICS feed.
+		if ev.ICSFeedID != "" {
+			if f, ok := feedByID[ev.ICSFeedID]; ok && !f.BlocksBooking {
+				continue
+			}
+		}
+		calID := ev.CalendarID
+		if calID == "" {
+			calID = MainCalendarID
+		}
+		if calID == MainCalendarID {
+			if c, ok := calByID[calID]; ok && !c.BlocksBooking {
+				continue
+			}
+			out = append(out, ev)
+			continue
+		}
+		if ev.ApprovedForMain {
+			out = append(out, ev)
+			continue
+		}
+		// One-way imported events on a user's personal calendar block bookings when calendar.blocks_booking=true.
+		if ev.ICSFeedID != "" || ev.Source == SourceM365Busy {
+			if c, ok := calByID[calID]; !ok || c.BlocksBooking {
+				out = append(out, ev)
+			}
+		}
+	}
+	return out, nil
 }
 
 func (s *Service) handleListTriage(w http.ResponseWriter, r *http.Request) {
