@@ -3,15 +3,18 @@ name: calendar
 services:
   db:
     image: postgres:16-alpine
+    profiles: ["standalone"]
     restart: unless-stopped
     labels:
       net.unraid.docker.icon: "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/postgres.png"
     environment:
       POSTGRES_DB: calendar
       POSTGRES_USER: calendar_owner
-      POSTGRES_PASSWORD: ${CALENDAR_DB_PASSWORD:?}
+      POSTGRES_PASSWORD: ${CALENDAR_DB_PASSWORD:-}
     volumes:
       - /mnt/cache/appdata/calendar/pgdata:/var/lib/postgresql/data
+    networks:
+      - homelab-db
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U calendar_owner -d calendar"]
       interval: 10s
@@ -24,12 +27,14 @@ services:
     labels:
       net.unraid.docker.icon: "${CALENDAR_APP_URL}/icon-192.png"
       net.unraid.docker.webui: "${CALENDAR_APP_URL}"
-    depends_on:
-      db:
-        condition: service_healthy
     read_only: true
     tmpfs:
       - /tmp
+    networks:
+      homelab-db: {}
+      homelab-ingress:
+        aliases:
+          - calendar-app
     environment:
       APP_SLUG: calendar
       APP_NAME: "Calendar"
@@ -53,7 +58,7 @@ services:
       TURNSTILE_SITE_KEY: ${CALENDAR_TURNSTILE_SITE_KEY:-}
       TURNSTILE_SECRET_KEY: ${CALENDAR_TURNSTILE_SECRET_KEY:-}
       MCP_GATEWAY_ISSUER: ${CALENDAR_MCP_GATEWAY_ISSUER:-}
-      DATABASE_URL: postgres://calendar_app:${CALENDAR_DB_APP_PASSWORD:?}@db:5432/calendar?sslmode=disable
+      DATABASE_URL: postgres://calendar_app:${CALENDAR_DB_APP_PASSWORD:?}@${CALENDAR_DB_HOST:-homelab-postgres}:5432/calendar?sslmode=disable
       GEMINI_API_KEY: ${CALENDAR_GEMINI_API_KEY:-}
       GEMINI_MODEL: ${CALENDAR_GEMINI_MODEL:-gemini-2.5-flash}
       COMMS_EMAIL_PROVIDER: ${CALENDAR_COMMS_EMAIL_PROVIDER:-telnyx}
@@ -68,6 +73,7 @@ services:
 
   cloudflared:
     image: cloudflare/cloudflared:latest
+    profiles: ["standalone"]
     restart: unless-stopped
     labels:
       net.unraid.docker.icon: "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/cloudflare.png"
@@ -75,4 +81,12 @@ services:
       - app
     command: tunnel --no-autoupdate run
     environment:
-      TUNNEL_TOKEN: ${CALENDAR_CLOUDFLARE_TUNNEL_TOKEN:?}
+      TUNNEL_TOKEN: ${CALENDAR_CLOUDFLARE_TUNNEL_TOKEN:-}
+    networks:
+      - homelab-ingress
+
+networks:
+  homelab-db:
+    external: true
+  homelab-ingress:
+    external: true
