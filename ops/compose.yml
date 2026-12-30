@@ -1,7 +1,11 @@
+name: calendar
+
 services:
   db:
     image: postgres:16-alpine
     restart: unless-stopped
+    labels:
+      net.unraid.docker.icon: "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/postgres.png"
     environment:
       POSTGRES_DB: calendar
       POSTGRES_USER: calendar_owner
@@ -17,6 +21,9 @@ services:
   app:
     image: ghcr.io/jaymart1983/calendar:main
     restart: unless-stopped
+    labels:
+      net.unraid.docker.icon: "${CALENDAR_APP_URL}/icon-192.png"
+      net.unraid.docker.webui: "${CALENDAR_APP_URL}"
     depends_on:
       db:
         condition: service_healthy
@@ -62,6 +69,8 @@ services:
   cloudflared:
     image: cloudflare/cloudflared:latest
     restart: unless-stopped
+    labels:
+      net.unraid.docker.icon: "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/cloudflare.png"
     depends_on:
       - app
     command: tunnel --no-autoupdate run
