@@ -476,6 +476,7 @@ func (s *Service) handleMe(w http.ResponseWriter, r *http.Request) {
 		"own_calendar_id":      ownCalendarID,
 		"main_calendar_access": access,
 		"pending_triage":       pendingTriage,
+		"ai_enabled":           s.aiConfigured(),
 	}
 	if realAdmin != nil {
 		resp["acting_as_user"] = map[string]any{

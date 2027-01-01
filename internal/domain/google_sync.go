@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jaymart1983/homelab-ops/platform/pkg/ai"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/security"
 )
 
@@ -1365,9 +1366,28 @@ type extractedEventCandidate struct {
 	Confidence  float64 `json:"confidence"`
 }
 
+func (s *Service) aiConfig() ai.Config {
+	cfg := ai.FromPlatformConfig(s.cfg)
+	if cfg.AppSlug == "" {
+		cfg.AppSlug = "calendar"
+	}
+	if strings.TrimSpace(s.endpoints.GeminiAPIURL) != "" {
+		cfg.GeminiBaseURL = s.endpoints.GeminiAPIURL
+	}
+	cfg.HTTPClient = s.httpClient
+	return cfg
+}
+
+func (s *Service) aiConfigured() bool {
+	if s.aiConfig().IsConfigured() {
+		return true
+	}
+	return ai.IsConfigured(s.cfg.GeminiAPIKey)
+}
+
 // ScanGmailForScheduleItems polls recent Gmail messages across ALL connected Google accounts
-// with scrape_gmail=true, uses Gemini to extract candidate events, checks household conflicts,
-// and writes new items to calendar.ai_triage_items.
+// with scrape_gmail=true, uses pkg/ai (AI_PROVIDER=agy with automatic Gemini fallback) to extract
+// candidate events, checks household conflicts, and writes new items to calendar.ai_triage_items.
 func (s *Service) ScanGmailForScheduleItems(ctx context.Context) (int, error) {
 	accounts, err := s.store.ListGoogleIntegrations(ctx)
 	if err != nil {
@@ -1376,7 +1396,7 @@ func (s *Service) ScanGmailForScheduleItems(ctx context.Context) (int, error) {
 	if len(accounts) == 0 {
 		return 0, ErrNotFound
 	}
-	if strings.TrimSpace(s.cfg.GeminiAPIKey) == "" {
+	if !s.aiConfigured() {
 		return 0, nil
 	}
 
@@ -1472,7 +1492,7 @@ func (s *Service) scanSingleGmailAccount(ctx context.Context, g *GoogleIntegrati
 		if err != nil {
 			continue
 		}
-		candidates, err := s.extractEventsWithGeminiText(ctx, subject, snippet, bodyText, tz)
+		candidates, err := s.extractEventsWithGeminiText(ctx, g.UserID, subject, snippet, bodyText, tz)
 		if err != nil {
 			s.logger.Warn("gemini gmail extraction failed", "msg_id", m.ID, "err", err)
 			continue
@@ -1602,7 +1622,7 @@ func decodeGmailBase64(raw string) string {
 	return ""
 }
 
-func (s *Service) extractEventsWithGeminiText(ctx context.Context, subject, snippet, bodyText, tz string) ([]extractedEventCandidate, error) {
+func (s *Service) extractEventsWithGeminiText(ctx context.Context, userID, subject, snippet, bodyText, tz string) ([]extractedEventCandidate, error) {
 	model := strings.TrimSpace(s.cfg.GeminiModel)
 	if model == "" {
 		model = "gemini-2.5-flash"
@@ -1621,24 +1641,25 @@ func (s *Service) extractEventsWithGeminiText(ctx context.Context, subject, snip
 			"responseMimeType": "application/json",
 		},
 	}
-	return s.callGeminiEventExtraction(ctx, model, reqPayload)
+	return s.callGeminiEventExtraction(ctx, userID, model, reqPayload)
 }
 
-func (s *Service) callGeminiEventExtraction(ctx context.Context, model string, reqPayload map[string]any) ([]extractedEventCandidate, error) {
-	raw, _ := json.Marshal(reqPayload)
-	endpoint := fmt.Sprintf("%s/models/%s:generateContent?key=%s", s.endpoints.GeminiAPIURL, url.PathEscape(model), url.QueryEscape(s.cfg.GeminiAPIKey))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
+func (s *Service) callGeminiEventExtraction(ctx context.Context, userID, model string, reqPayload map[string]any) ([]extractedEventCandidate, error) {
+	raw, err := json.Marshal(reqPayload)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := s.httpClient.Do(req)
+	aiCfg := s.aiConfig()
+	resp, err := ai.DoGeminiGenerateContent(ctx, ai.GeminiCallOptions{
+		Config:       aiCfg,
+		AppSlug:      aiCfg.AppSlug,
+		UserID:       userID,
+		ThreadID:     "",
+		GeminiAPIKey: s.cfg.GeminiAPIKey,
+		HTTPClient:   s.httpClient,
+	}, model, raw)
 	if err != nil {
 		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("gemini API returned HTTP %d", resp.StatusCode)
 	}
 	var gResp struct {
 		Candidates []struct {
@@ -1649,7 +1670,7 @@ func (s *Service) callGeminiEventExtraction(ctx context.Context, model string, r
 			} `json:"content"`
 		} `json:"candidates"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 512<<10)).Decode(&gResp); err != nil {
+	if err := json.Unmarshal(resp.Body, &gResp); err != nil {
 		return nil, err
 	}
 	if len(gResp.Candidates) == 0 || len(gResp.Candidates[0].Content.Parts) == 0 {
