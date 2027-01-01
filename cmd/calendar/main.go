@@ -99,11 +99,9 @@ func main() {
 	broker := sse.NewBroker()
 	broker.RegisterRoutes(mux, authSvc)
 
-	var aiProvider aithread.Provider = &aithread.EchoProvider{}
-	if cfg.GeminiAPIKey != "" {
-		aiProvider = aithread.NewGeminiProvider(cfg.GeminiAPIKey, cfg.GeminiModel)
-	}
+	aiProvider := aithread.NewDefaultProvider(cfg)
 	aiSvc := aithread.NewService(aiProvider, broker, "You are the household scheduling assistant for Calendar.")
+	aiSvc.SetAppSlug(cfg.AppSlug)
 	aiSvc.RegisterRoutes(mux, authSvc)
 
 	notifySvc := notify.NewService(broker, cfg.VAPIDPublicKey)

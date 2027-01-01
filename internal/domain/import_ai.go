@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/jaymart1983/homelab-ops/platform/pkg/ai"
 )
 
 const maxImportImageBytes = 10 << 20 // 10 MiB
@@ -49,7 +51,7 @@ func (s *Service) handleImportParse(w http.ResponseWriter, r *http.Request) {
 
 	_, acting := realAdminFromContext(r.Context())
 	isUserPersonal := prof.IsContributor() || acting
-	candidates, err := s.parseScheduleImageWithGemini(r.Context(), imgBytes, mimeType, tz, isUserPersonal)
+	candidates, err := s.parseScheduleImageWithGemini(r.Context(), prof.UserID, imgBytes, mimeType, tz, isUserPersonal)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 		return
@@ -213,9 +215,9 @@ func isAllowedImageMIME(mime string) bool {
 	}
 }
 
-func (s *Service) parseScheduleImageWithGemini(ctx context.Context, imgBytes []byte, mimeType, tz string, isContributorSchedule bool) ([]parsedImportCandidate, error) {
-	if strings.TrimSpace(s.cfg.GeminiAPIKey) == "" {
-		return nil, errors.New("GEMINI_API_KEY is not configured for multimodal screenshot parsing")
+func (s *Service) parseScheduleImageWithGemini(ctx context.Context, userID string, imgBytes []byte, mimeType, tz string, isContributorSchedule bool) ([]parsedImportCandidate, error) {
+	if !s.aiConfigured() {
+		return nil, errors.New("AI provider is not configured for multimodal screenshot parsing")
 	}
 	model := strings.TrimSpace(s.cfg.GeminiModel)
 	if model == "" {
@@ -248,20 +250,21 @@ func (s *Service) parseScheduleImageWithGemini(ctx context.Context, imgBytes []b
 		},
 	}
 
-	raw, _ := json.Marshal(reqPayload)
-	endpoint := fmt.Sprintf("%s/models/%s:generateContent?key=%s", s.endpoints.GeminiAPIURL, model, s.cfg.GeminiAPIKey)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(string(raw)))
+	raw, err := json.Marshal(reqPayload)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := s.httpClient.Do(req)
+	aiCfg := s.aiConfig()
+	resp, err := ai.DoGeminiGenerateContent(ctx, ai.GeminiCallOptions{
+		Config:       aiCfg,
+		AppSlug:      aiCfg.AppSlug,
+		UserID:       userID,
+		ThreadID:     "",
+		GeminiAPIKey: s.cfg.GeminiAPIKey,
+		HTTPClient:   s.httpClient,
+	}, model, raw)
 	if err != nil {
 		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("gemini multimodal API returned HTTP %d", resp.StatusCode)
 	}
 	var gResp struct {
 		Candidates []struct {
@@ -272,7 +275,7 @@ func (s *Service) parseScheduleImageWithGemini(ctx context.Context, imgBytes []b
 			} `json:"content"`
 		} `json:"candidates"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 512<<10)).Decode(&gResp); err != nil {
+	if err := json.Unmarshal(resp.Body, &gResp); err != nil {
 		return nil, err
 	}
 	if len(gResp.Candidates) == 0 || len(gResp.Candidates[0].Content.Parts) == 0 {
